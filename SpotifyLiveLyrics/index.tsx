@@ -47,12 +47,13 @@ interface OsPlaybackAnchor {
     basePositionMs: number;
     sampledAt: number;
     durationMs: number;
+    mode: "spotify-api" | "windows-os" | "none";
 }
 
 const lyricsCache = new Map<string, LyricsResult>();
 
 const SOURCES = [
-    { id: "auto", label: "Auto (Instant All-13 Race)" },
+    { id: "auto", label: "Auto (Prioritize Spotify & Synced)" },
     { id: "spotify", label: "Spotify (Official)" },
     { id: "lrclib", label: "LRCLIB (Synced)" },
     { id: "netease", label: "NetEase (Word/Line Sync)" },
@@ -71,7 +72,7 @@ const SOURCES = [
 const settings = definePluginSettings({
     spotifySpDcCookie: {
         type: OptionType.STRING,
-        description: "Optional: Paste your Spotify 'sp_dc' cookie from spotify.com for official Spotify lyrics",
+        description: "Paste your Spotify 'sp_dc' cookie from spotify.com to sync lyrics & timeline directly with Spotify",
         default: "",
     },
     timeOffsetMs: {
@@ -86,7 +87,7 @@ const settings = definePluginSettings({
     },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
-        description: "Automatically animate word-by-word on unsynced lyrics using track duration",
+        description: "Automatically animate word-by-word on unsynced lyrics only when no synced source exists",
         default: true,
     },
 });
@@ -102,7 +103,7 @@ function buildUrl(origin: string, pathParts: string[], query?: Record<string, st
     return u.toString();
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 2200): Promise<Response | null> {
+async function fetchWithTimeout(url: string, timeoutMs = 2500): Promise<Response | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -173,7 +174,6 @@ function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
 
     rawEntries.sort((a, b) => a.time - b.time);
 
-    // Deduplicate bilingual translation lines sharing the exact same timestamp
     const dedupedEntries: { time: number; rawBody: string }[] = [];
     for (const entry of rawEntries) {
         const prev = dedupedEntries[dedupedEntries.length - 1];
@@ -283,7 +283,7 @@ async function fetchDirectLrclib(
             duration: String(durationSec),
         });
         tasks.push(
-            fetchWithTimeout(exactUrl, 1800)
+            fetchWithTimeout(exactUrl, 2200)
                 .then(r => (r && r.ok ? r.json() : null))
                 .then(data => {
                     if (data?.syncedLyrics) {
@@ -308,7 +308,7 @@ async function fetchDirectLrclib(
         q: `${title} ${artist}`.trim(),
     });
     tasks.push(
-        fetchWithTimeout(searchUrl, 2000)
+        fetchWithTimeout(searchUrl, 2400)
             .then(r => (r && r.ok ? r.json() : null))
             .then(list => {
                 if (!Array.isArray(list) || list.length === 0) return null;
@@ -356,7 +356,7 @@ async function fetchDirectLrclib(
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
     const parts = artist ? ["api", title, artist] : ["api", title];
-    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2000);
+    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2200);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -374,7 +374,7 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
 
 async function fetchDirectLyricsOvh(title: string, artist: string): Promise<LyricsResult | null> {
     if (!artist) return null;
-    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2000);
+    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2200);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -416,6 +416,18 @@ function streamAllLyrics(
     } else if (preferredSource === "lyricsovh") {
         racers.push(fetchDirectLyricsOvh(title, artist));
     } else if (preferredSource === "auto") {
+        if (spotifyTrackId && spotifySpDc.trim() && Native?.searchNativeLyrics) {
+            racers.push(
+                Native.searchNativeLyrics(title, artist, "spotify", spotifyTrackId, spotifySpDc)
+                    .then(r => {
+                        if (!r?.syncedLrc && !r?.plain) return null;
+                        const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
+                        return { synced: parsed, plain: r.plain, source: r.source, quality: parsed.length > 0 ? 4 : 1 };
+                    })
+                    .catch(() => null)
+            );
+        }
+
         racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
         if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
         racers.push(fetchDirectLyrist(title, artist));
@@ -465,31 +477,41 @@ function streamAllLyrics(
             if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 15))) {
                 if (!bestSoFar || res.quality > bestSoFar.quality) {
                     bestSoFar = res;
-                    lyricsCache.set(cacheKey, bestSoFar);
-                    onUpdate(bestSoFar, pending === 0 || bestSoFar.quality === 3);
+                    if (bestSoFar.quality >= 2 || pending === 0) {
+                        lyricsCache.set(cacheKey, bestSoFar);
+                        onUpdate(bestSoFar, pending === 0 || bestSoFar.quality === 4);
+                    }
                 }
             }
 
-            if (pending === 0 && !bestSoFar) {
-                onUpdate(
-                    {
-                        synced: [],
-                        plain: null,
-                        source:
-                            preferredSource === "spotify" && !spotifySpDc.trim()
-                                ? "Set sp_dc cookie in Settings"
-                                : "None (Checked 13 sites)",
-                        quality: 0,
-                    },
-                    true
-                );
-            } else if (pending === 0 && bestSoFar) {
-                onUpdate(bestSoFar, true);
+            if (pending === 0) {
+                if (bestSoFar) {
+                    lyricsCache.set(cacheKey, bestSoFar);
+                    onUpdate(bestSoFar, true);
+                } else {
+                    onUpdate(
+                        {
+                            synced: [],
+                            plain: null,
+                            source:
+                                preferredSource === "spotify" && !spotifySpDc.trim()
+                                    ? "Set sp_dc cookie in Settings"
+                                    : "None (Checked 13 sites)",
+                            quality: 0,
+                        },
+                        true
+                    );
+                }
             }
         }).catch(() => {
             if (cancelled) return;
-            if (--pending === 0 && !bestSoFar) {
-                onUpdate({ synced: [], plain: null, source: "None", quality: 0 }, true);
+            if (--pending === 0) {
+                if (bestSoFar) {
+                    lyricsCache.set(cacheKey, bestSoFar);
+                    onUpdate(bestSoFar, true);
+                } else {
+                    onUpdate({ synced: [], plain: null, source: "None", quality: 0 }, true);
+                }
             }
         });
     }
@@ -537,7 +559,7 @@ function FloatingLyricsDock() {
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
-    const [isOsSynced, setIsOsSynced] = useState<boolean>(false);
+    const [syncMode, setSyncMode] = useState<"spotify-api" | "windows-os" | "none">("none");
     const [isPaused, setIsPaused] = useState<boolean>(false);
     const [localOffsetMs, setLocalOffsetMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
@@ -563,6 +585,7 @@ function FloatingLyricsDock() {
         basePositionMs: 0,
         sampledAt: 0,
         durationMs: 0,
+        mode: "none",
     });
 
     const totalOffset = timeOffsetMs + localOffsetMs;
@@ -571,10 +594,12 @@ function FloatingLyricsDock() {
         if (!Native?.getSystemPlaybackState) return;
 
         let active = true;
-        const pollOs = async () => {
+        const pollIntervalMs = spotifySpDcCookie.trim() ? 450 : 150;
+
+        const pollState = async () => {
             if (!active) return;
             try {
-                const state = await Native.getSystemPlaybackState();
+                const state = await Native.getSystemPlaybackState(spotifySpDcCookie);
                 if (!active) return;
 
                 if (state?.available && state.durationMs > 0) {
@@ -584,27 +609,28 @@ function FloatingLyricsDock() {
                         basePositionMs: state.positionMs,
                         sampledAt: state.sampledAt || Date.now(),
                         durationMs: state.durationMs,
+                        mode: state.mode || "windows-os",
                     };
-                    setIsOsSynced(true);
+                    setSyncMode(state.mode || "windows-os");
                     setIsPaused(!state.playing);
                 } else {
                     osAnchorRef.current.active = false;
-                    setIsOsSynced(false);
+                    setSyncMode("none");
                     setIsPaused(false);
                 }
             } catch {
                 osAnchorRef.current.active = false;
-                setIsOsSynced(false);
+                setSyncMode("none");
             }
         };
 
-        pollOs();
-        const timer = setInterval(pollOs, 150);
+        pollState();
+        const timer = setInterval(pollState, pollIntervalMs);
         return () => {
             active = false;
             clearInterval(timer);
         };
-    }, []);
+    }, [spotifySpDcCookie]);
 
     useEffect(() => {
         let rafId: number;
@@ -1027,8 +1053,12 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     <span>{formatTime(elapsedMs)}</span>
-                                    <span style={{ color: isOsSynced ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
-                                        {isOsSynced ? "● PC OS Sync" : "Cloud Sync"}
+                                    <span style={{ color: syncMode !== "none" ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
+                                        {syncMode === "spotify-api"
+                                            ? "● Spotify Direct Sync"
+                                            : syncMode === "windows-os"
+                                              ? "● PC OS Sync"
+                                              : "Cloud Sync"}
                                     </span>
                                     <span>{formatTime(durationMs)}</span>
                                 </div>
@@ -1128,7 +1158,7 @@ function FloatingLyricsDock() {
 
                             {loading && (
                                 <div style={{ color: "rgba(255,255,255,0.7)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
-                                    Racing 13 lyric sources...
+                                    Syncing lyrics...
                                 </div>
                             )}
 
@@ -1290,7 +1320,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "OS-locked word-by-word Spotify karaoke lyrics with parallel 13-site racing.",
+    description: "Direct Spotify API & OS-locked word-by-word karaoke lyrics.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
