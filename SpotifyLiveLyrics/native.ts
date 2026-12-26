@@ -1,4 +1,4 @@
-import { execFile } from "child_process";
+import { ChildProcessWithoutNullStreams, spawn } from "child_process";
 import { IpcMainInvokeEvent, net } from "electron";
 
 export interface NativeLyricsResult {
@@ -20,7 +20,6 @@ export interface SystemPlaybackState {
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 let cachedSpotifyToken: { token: string; expiresAt: number; cookie: string } | null = null;
-let smtcInFlight = false;
 let lastSmtcState: SystemPlaybackState = {
     available: false,
     playing: false,
@@ -31,85 +30,110 @@ let lastSmtcState: SystemPlaybackState = {
     sampledAt: 0,
 };
 
-// Queries Windows System Media Transport Controls (SMTC) directly from the OS
-const SMTC_PS_SCRIPT = `
+let psWorker: ChildProcessWithoutNullStreams | null = null;
+let psBuffer = "";
+
+// Persistent PowerShell loop that streams exact Windows Media Session timestamps every 120ms with zero startup lag
+const PERSISTENT_SMTC_SCRIPT = `
 $ErrorActionPreference = 'SilentlyContinue'
+[void][Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
+})[0]
+
 function Await($WinRtTask, $ResultType) {
     $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    $netTask.Result
+    $netTask.Wait(1000) | Out-Null
+    return $netTask.Result
 }
-[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-$sessions = $mgr.GetSessions()
-$target = $sessions | Where-Object { $_.SourceAppUserModelId -match 'Spotify' } | Select-Object -First 1
-if (-not $target) { $target = $mgr.GetCurrentSession() }
-if (-not $target) {
-    '{"available":false}'
-    exit
+
+while ($true) {
+    try {
+        $sessions = $mgr.GetSessions()
+        $target = $null
+        foreach ($s in $sessions) {
+            if ($s.SourceAppUserModelId -match 'Spotify') { $target = $s; break }
+        }
+        if (-not $target) { $target = $mgr.GetCurrentSession() }
+
+        if ($target) {
+            $pb = $target.GetPlaybackInfo()
+            $tl = $target.GetTimelineProperties()
+            $playing = ($pb.PlaybackStatus.ToString() -eq 'Playing')
+            $posMs = [math]::Round($tl.Position.TotalMilliseconds)
+            $durMs = [math]::Round($tl.EndTime.TotalMilliseconds)
+            $lastUpdated = $tl.LastUpdatedTime.ToUnixTimeMilliseconds()
+            Write-Output ("SMTC|" + $playing + "|" + $posMs + "|" + $durMs + "|" + $lastUpdated)
+        } else {
+            Write-Output "SMTC|False|0|0|0"
+        }
+    } catch {
+        Write-Output "SMTC|False|0|0|0"
+    }
+    Start-Sleep -Milliseconds 120
 }
-$pb = $target.GetPlaybackInfo()
-$tl = $target.GetTimelineProperties()
-$props = Await ($target.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
-$playing = ($pb.PlaybackStatus -eq 'Playing')
-$posMs = [math]::Round($tl.Position.TotalMilliseconds)
-$durMs = [math]::Round($tl.EndTime.TotalMilliseconds)
-$out = @{
-    available = $true
-    playing = $playing
-    positionMs = $posMs
-    durationMs = $durMs
-    title = [string]$props.Title
-    artist = [string]$props.Artist
-} | ConvertTo-Json -Compress
-$out
 `;
 
-export function getSystemPlaybackState(_: IpcMainInvokeEvent): Promise<SystemPlaybackState> {
-    if (process.platform !== "win32") {
-        return Promise.resolve({ ...lastSmtcState, available: false });
-    }
+function ensureSmtcWorker() {
+    if (process.platform !== "win32" || psWorker) return;
 
-    if (smtcInFlight) {
-        return Promise.resolve(lastSmtcState);
-    }
-
-    smtcInFlight = true;
-    return new Promise(resolve => {
-        execFile(
+    try {
+        psWorker = spawn(
             "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SMTC_PS_SCRIPT],
-            { timeout: 1500, windowsHide: true },
-            (err, stdout) => {
-                smtcInFlight = false;
-                if (!err && stdout) {
-                    try {
-                        const parsed = JSON.parse(stdout.trim());
-                        if (parsed?.available) {
-                            lastSmtcState = {
-                                available: true,
-                                playing: Boolean(parsed.playing),
-                                positionMs: Number(parsed.positionMs) || 0,
-                                durationMs: Number(parsed.durationMs) || 0,
-                                title: parsed.title || "",
-                                artist: parsed.artist || "",
-                                sampledAt: Date.now(),
-                            };
-                            return resolve(lastSmtcState);
-                        }
-                    } catch {}
-                }
-                lastSmtcState = { ...lastSmtcState, available: false };
-                resolve(lastSmtcState);
-            }
+            ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", PERSISTENT_SMTC_SCRIPT],
+            { windowsHide: true }
         );
-    });
+
+        psWorker.stdout.on("data", (chunk: Buffer) => {
+            psBuffer += chunk.toString("utf8");
+            const lines = psBuffer.split(/\r?\n/);
+            psBuffer = lines.pop() || "";
+
+            for (const line of lines) {
+                if (!line.startsWith("SMTC|")) continue;
+                const [, playingStr, posStr, durStr, updatedStr] = line.split("|");
+                const playing = playingStr === "True";
+                const posMs = Number(posStr) || 0;
+                const durMs = Number(durStr) || 0;
+                const lastUpdated = Number(updatedStr) || 0;
+
+                if (durMs > 0) {
+                    // Compensate for elapsed time since Windows last stamped tl.Position
+                    const driftSinceStamp = playing && lastUpdated > 0 ? Math.max(0, Math.min(3000, Date.now() - lastUpdated)) : 0;
+                    lastSmtcState = {
+                        available: true,
+                        playing,
+                        positionMs: posMs + driftSinceStamp,
+                        durationMs: durMs,
+                        title: "",
+                        artist: "",
+                        sampledAt: Date.now(),
+                    };
+                } else {
+                    lastSmtcState = { ...lastSmtcState, available: false };
+                }
+            }
+        });
+
+        psWorker.on("exit", () => {
+            psWorker = null;
+        });
+    } catch {
+        psWorker = null;
+    }
 }
 
-function makeUrl(origin: string, pathParts: string[], query?: Record<string, string>): string {
-    const u = new URL(origin);
+export function getSystemPlaybackState(_: IpcMainInvokeEvent): Promise<SystemPlaybackState> {
+    ensureSmtcWorker();
+    return Promise.resolve(lastSmtcState);
+}
+
+function makeUrl(host: string, pathParts: string[], query?: Record<string, string>, protocol = "https"): string {
+    const u = new URL(`${protocol}://${host}`);
     u.pathname = "/" + pathParts.map(p => p.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
     if (query) {
         for (const [k, v] of Object.entries(query)) {
@@ -269,7 +293,7 @@ async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
         return cachedSpotifyToken.token;
     }
 
-    const tokenUrl = makeUrl("https://spotify.com", ["get_access_token"], {
+    const tokenUrl = makeUrl("spotify.com", ["get_access_token"], {
         reason: "transport",
         productType: "web_player",
     });
@@ -301,7 +325,7 @@ async function fromSpotify(trackId: string, spDc: string): Promise<NativeLyricsR
     const token = await getSpotifyAccessToken(spDc);
     if (!token) return null;
 
-    const lyricsUrl = makeUrl("https://spotify.com", ["color-lyrics", "v2", "track", trackId], {
+    const lyricsUrl = makeUrl("spotify.com", ["color-lyrics", "v2", "track", trackId], {
         format: "json",
         vocalRemoval: "false",
         market: "from_token",
@@ -343,7 +367,7 @@ async function fromSpotify(trackId: string, spDc: string): Promise<NativeLyricsR
 }
 
 async function fromNetease(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://163.com", ["api", "search", "get", "web"], {
+    const searchUrl = makeUrl("163.com", ["api", "search", "get", "web"], {
         csrf_token: "",
         s: `${title} ${artist}`.trim(),
         type: "1",
@@ -357,7 +381,7 @@ async function fromNetease(title: string, artist: string): Promise<NativeLyricsR
     const songId = JSON.parse(rawSearch)?.result?.songs?.[0]?.id;
     if (!songId) return null;
 
-    const lyricUrl = makeUrl("https://163.com", ["api", "song", "lyric"], {
+    const lyricUrl = makeUrl("163.com", ["api", "song", "lyric"], {
         id: String(songId),
         lv: "1",
         kv: "1",
@@ -390,7 +414,7 @@ async function fromNetease(title: string, artist: string): Promise<NativeLyricsR
 }
 
 async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://qq.com", ["soso", "fcgi-bin", "client_search_cp"], {
+    const searchUrl = makeUrl("qq.com", ["soso", "fcgi-bin", "client_search_cp"], {
         p: "1",
         n: "3",
         w: `${title} ${artist}`.trim(),
@@ -402,7 +426,7 @@ async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsR
     const songmid = JSON.parse(rawSearch)?.data?.song?.list?.[0]?.songmid;
     if (!songmid) return null;
 
-    const lyricUrl = makeUrl("https://qq.com", ["lyric", "fcgi-bin", "fcg_query_lyric_new.fcg"], {
+    const lyricUrl = makeUrl("qq.com", ["lyric", "fcgi-bin", "fcg_query_lyric_new.fcg"], {
         songmid: String(songmid),
         format: "json",
         nobase64: "1",
@@ -420,26 +444,24 @@ async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsR
 }
 
 async function fromKugou(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("http://kugou.com", ["search"], {
-        ver: "1",
-        man: "yes",
-        client: "pc",
-        keyword: artist ? `${artist} - ${title}` : title,
-    });
+    const searchUrl = makeUrl(
+        "kugou.com",
+        ["search"],
+        { ver: "1", man: "yes", client: "pc", keyword: artist ? `${artist} - ${title}` : title },
+        "http"
+    );
     const rawSearch = await electronGet(searchUrl);
     if (!rawSearch) return null;
 
     const candidate = JSON.parse(rawSearch)?.candidates?.[0];
     if (!candidate?.id || !candidate?.accesskey) return null;
 
-    const dlUrl = makeUrl("http://kugou.com", ["download"], {
-        ver: "1",
-        client: "pc",
-        id: String(candidate.id),
-        accesskey: String(candidate.accesskey),
-        fmt: "lrc",
-        charset: "utf8",
-    });
+    const dlUrl = makeUrl(
+        "kugou.com",
+        ["download"],
+        { ver: "1", client: "pc", id: String(candidate.id), accesskey: String(candidate.accesskey), fmt: "lrc", charset: "utf8" },
+        "http"
+    );
     const rawDl = await electronGet(dlUrl);
     if (!rawDl) return null;
 
@@ -455,7 +477,7 @@ async function fromKugou(title: string, artist: string): Promise<NativeLyricsRes
 }
 
 async function fromGenius(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://genius.com", ["api", "search", "multi"], { q: `${title} ${artist}`.trim() });
+    const searchUrl = makeUrl("genius.com", ["api", "search", "multi"], { q: `${title} ${artist}`.trim() });
     const rawSearch = await electronGet(searchUrl);
     if (!rawSearch) return null;
 
@@ -490,14 +512,14 @@ async function fromGenius(title: string, artist: string): Promise<NativeLyricsRe
 }
 
 async function fromMusixmatch(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://musixmatch.com", ["search", `${title} ${artist}`.trim()]);
+    const searchUrl = makeUrl("musixmatch.com", ["search", `${title} ${artist}`.trim()]);
     const searchHtml = await electronGet(searchUrl);
     if (!searchHtml) return null;
 
     const linkMatch = searchHtml.match(/href="(\/lyrics\/[^"]+)"/i);
     if (!linkMatch) return null;
 
-    const pageHtml = await electronGet(makeUrl("https://musixmatch.com", [linkMatch[1]]));
+    const pageHtml = await electronGet(makeUrl("musixmatch.com", [linkMatch[1]]));
     if (!pageHtml) return null;
 
     const nextDataMatch = pageHtml.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
@@ -532,7 +554,7 @@ async function fromAZLyrics(title: string, artist: string): Promise<NativeLyrics
     const titleSlug = slugifyAZ(title);
     if (!artistSlug || !titleSlug) return null;
 
-    const html = await electronGet(makeUrl("https://azlyrics.com", ["lyrics", artistSlug, `${titleSlug}.html`]));
+    const html = await electronGet(makeUrl("azlyrics.com", ["lyrics", artistSlug, `${titleSlug}.html`]));
     if (!html) return null;
 
     const marker = html.indexOf("Usage of azlyrics.com content");
@@ -547,10 +569,12 @@ async function fromAZLyrics(title: string, artist: string): Promise<NativeLyrics
 
 async function fromChartLyrics(title: string, artist: string): Promise<NativeLyricsResult | null> {
     if (!artist) return null;
-    const url = makeUrl("http://chartlyrics.com", ["apiv1.asmx", "SearchLyricDirect"], {
-        artist,
-        song: title,
-    });
+    const url = makeUrl(
+        "chartlyrics.com",
+        ["apiv1.asmx", "SearchLyricDirect"],
+        { artist, song: title },
+        "http"
+    );
     const xml = await electronGet(url);
     if (!xml) return null;
 
@@ -560,14 +584,14 @@ async function fromChartLyrics(title: string, artist: string): Promise<NativeLyr
 }
 
 async function fromLyricsFreak(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://lyricsfreak.com", ["search.php"], { q: `${title} ${artist}`.trim() });
+    const searchUrl = makeUrl("lyricsfreak.com", ["search.php"], { q: `${title} ${artist}`.trim() });
     const searchHtml = await electronGet(searchUrl);
     if (!searchHtml) return null;
 
     const linkMatch = searchHtml.match(/href="(\/[^"]+_[^"]+\.html)"/i);
     if (!linkMatch) return null;
 
-    const pageHtml = await electronGet(makeUrl("https://lyricsfreak.com", [linkMatch[1]]));
+    const pageHtml = await electronGet(makeUrl("lyricsfreak.com", [linkMatch[1]]));
     if (!pageHtml) return null;
 
     const divMatch = /<div[^>]*id="content"[^>]*class="lyrictxt[^"]*"[^>]*>/i.exec(pageHtml);
@@ -584,7 +608,7 @@ async function fromSongLyrics(title: string, artist: string): Promise<NativeLyri
     const titleSlug = slugifyDash(title);
     if (!artistSlug || !titleSlug) return null;
 
-    const html = await electronGet(makeUrl("https://songlyrics.com", [artistSlug, `${titleSlug}-lyrics`]) + "/");
+    const html = await electronGet(makeUrl("songlyrics.com", [artistSlug, `${titleSlug}-lyrics`]) + "/");
     if (!html) return null;
 
     const match = html.match(/<p[^>]*id="songLyricsDiv"[^>]*>([\s\S]*?)<\/p>/i);
