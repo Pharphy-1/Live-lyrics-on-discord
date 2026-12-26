@@ -53,17 +53,14 @@ function decodeHtml(str: string): string {
 
 function cleanGeniusText(raw: string): string {
     let text = raw
-        // Remove Genius "175 ContributorsTranslations..." header up to the first [Section] or "Lyrics"
         .replace(/^\d+\s*Contributors?[\s\S]*?(?=\[|Lyrics\b)/i, "")
         .replace(/^.*?\bLyrics\s*\n+/i, "")
-        // Remove Genius "See [Artist] Live / Get tickets" promo boxes
         .replace(/See .*? LiveGet tickets as low as \$\d+/gi, "")
         .replace(/You might also like/gi, "")
         .replace(/\d*Embed$/i, "")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
 
-    // If a section header like [Verse 1] exists near the top, trim any leftover translation language names above it
     const firstBracket = text.indexOf("[");
     if (firstBracket > 0 && firstBracket < 250) {
         const before = text.slice(0, firstBracket);
@@ -226,7 +223,6 @@ async function fromGenius(title: string, artist: string): Promise<NativeLyricsRe
     const html = await electronGet(songUrl);
     if (!html) return null;
 
-    // Strip Genius's sticky header bar inside the lyrics container before parsing
     const cleanedHtml = html.replace(/<div[^>]*class="[^"]*LyricsHeader[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/gi, "");
 
     const blocks: string[] = [];
