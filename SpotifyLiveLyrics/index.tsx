@@ -89,25 +89,28 @@ function formatTime(ms: number): string {
 
 function parseLRC(lrc: string): LyricLine[] {
     const lines: LyricLine[] = [];
-    const regex = /\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)/;
+    const tagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
 
-    for (const rawLine of lrc.split("\n")) {
-        const match = rawLine.match(regex);
-        if (!match) continue;
+    for (const rawLine of lrc.split(/\r?\n/)) {
+        const matches = [...rawLine.matchAll(tagRegex)];
+        if (matches.length === 0) continue;
 
-        const minutes = parseInt(match[1], 10);
-        const seconds = parseInt(match[2], 10);
-        const msStr = match[3].padEnd(3, "0");
-        const ms = parseInt(msStr, 10);
-        const text = match[4].trim();
+        const text = rawLine.replace(tagRegex, "").trim();
+        if (!text) continue;
 
-        if (text) {
+        for (const match of matches) {
+            const minutes = parseInt(match[1], 10);
+            const seconds = parseInt(match[2], 10);
+            const msStr = (match[3] || "0").padEnd(3, "0").slice(0, 3);
+            const ms = parseInt(msStr, 10);
+
             lines.push({
                 time: minutes * 60 * 1000 + seconds * 1000 + ms,
                 text,
             });
         }
     }
+
     return lines.sort((a, b) => a.time - b.time);
 }
 
@@ -118,7 +121,7 @@ function firstHit(promises: Promise<LyricsResult | null>[]): Promise<LyricsResul
 
         for (const p of promises) {
             p.then(res => {
-                if (res && (res.synced.length > 0 || res.plain)) {
+                if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 20))) {
                     resolve(res);
                 } else if (--pending === 0) {
                     resolve(null);
@@ -131,46 +134,58 @@ function firstHit(promises: Promise<LyricsResult | null>[]): Promise<LyricsResul
 }
 
 async function fetchDirectLrclib(title: string, artist: string, album: string, durationSec: number): Promise<LyricsResult | null> {
-    const requests: Promise<LyricsResult | null>[] = [];
-
     if (artist && durationSec > 0) {
-        const exactUrl = buildFrontendUrl("lrclib.net", ["api", "get"], {
-            track_name: title,
-            artist_name: artist,
-            album_name: album,
-            duration: String(durationSec),
-        });
-        requests.push(
-            fetch(exactUrl)
-                .then(r => (r.ok ? r.json() : null))
-                .then(data => {
-                    if (data?.syncedLyrics) return { synced: parseLRC(data.syncedLyrics), plain: data.plainLyrics || null, source: "LRCLIB" };
-                    if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
-                    return null;
-                })
-                .catch(() => null)
-        );
+        try {
+            const exactUrl = buildFrontendUrl("lrclib.net", ["api", "get"], {
+                track_name: title,
+                artist_name: artist,
+                album_name: album,
+                duration: String(durationSec),
+            });
+            const exactRes = await fetch(exactUrl);
+            if (exactRes.ok) {
+                const data = await exactRes.json();
+                if (data?.syncedLyrics) {
+                    const parsed = parseLRC(data.syncedLyrics);
+                    if (parsed.length > 0) return { synced: parsed, plain: data.plainLyrics || null, source: "LRCLIB (Synced)" };
+                }
+                if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
+            }
+        } catch {}
     }
 
-    const searchUrl = buildFrontendUrl("lrclib.net", ["api", "search"], {
-        q: `${title} ${artist}`.trim(),
-    });
-    requests.push(
-        fetch(searchUrl)
-            .then(r => (r.ok ? r.json() : null))
-            .then(list => {
-                if (Array.isArray(list) && list.length > 0) {
-                    const best = list.find((r: any) => r.syncedLyrics) || list[0];
-                    if (best?.syncedLyrics) return { synced: parseLRC(best.syncedLyrics), plain: best.plainLyrics || null, source: "LRCLIB" };
-                    if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
-                }
-                return null;
-            })
-            .catch(() => null)
-    );
+    try {
+        const searchUrl = buildFrontendUrl("lrclib.net", ["api", "search"], {
+            q: `${title} ${artist}`.trim(),
+        });
+        const searchRes = await fetch(searchUrl);
+        if (searchRes.ok) {
+            const list = await searchRes.json();
+            if (Array.isArray(list) && list.length > 0) {
+                const valid = list.filter((r: any) => !r.instrumental && (r.syncedLyrics || r.plainLyrics));
+                const pool = valid.length > 0 ? valid : list;
 
-    // Fire exact and fuzzy LRCLIB queries at the exact same time
-    return firstHit(requests);
+                pool.sort((a: any, b: any) => {
+                    const aSync = a.syncedLyrics ? 0 : 1;
+                    const bSync = b.syncedLyrics ? 0 : 1;
+                    if (aSync !== bSync) return aSync - bSync;
+                    if (durationSec > 0 && a.duration && b.duration) {
+                        return Math.abs(a.duration - durationSec) - Math.abs(b.duration - durationSec);
+                    }
+                    return 0;
+                });
+
+                const best = pool[0];
+                if (best?.syncedLyrics) {
+                    const parsed = parseLRC(best.syncedLyrics);
+                    if (parsed.length > 0) return { synced: parsed, plain: best.plainLyrics || null, source: "LRCLIB (Synced)" };
+                }
+                if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
+            }
+        }
+    } catch {}
+
+    return null;
 }
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
@@ -219,10 +234,8 @@ async function resolveAllLyrics(
     } else if (preferredSource === "lyricsovh") {
         result = await fetchDirectLyricsOvh(title, artist);
     } else if (preferredSource === "auto") {
-        // Stage 1: LRCLIB (exact + fuzzy in parallel)
         result = await fetchDirectLrclib(title, artist, album, durationSec);
 
-        // Stage 2: Race ALL remaining 11 sources simultaneously (native + browser APIs)
         if (!result) {
             const fallbackRacers: Promise<LyricsResult | null>[] = [
                 fetchDirectLyrist(title, artist),
@@ -313,6 +326,7 @@ function FloatingLyricsDock() {
     const [pos, setPos] = useState({ x: 150, y: 46 });
     const [dragging, setDragging] = useState(false);
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+    const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
@@ -349,9 +363,12 @@ function FloatingLyricsDock() {
     }, [syncedLines, timeOffsetMs, customQuery]);
 
     useEffect(() => {
-        if (activeIndex >= 0 && activeLineRef.current) {
-            activeLineRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
+        const box = scrollBoxRef.current;
+        const lineEl = activeLineRef.current;
+        if (!box || !lineEl || activeIndex < 0) return;
+
+        const targetTop = lineEl.offsetTop - box.clientHeight / 2 + lineEl.clientHeight / 2;
+        box.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
     }, [activeIndex]);
 
     useEffect(() => {
@@ -746,17 +763,17 @@ function FloatingLyricsDock() {
                         )}
 
                         <div
+                            ref={scrollBoxRef}
                             style={{
+                                position: "relative",
                                 padding: "18px 18px",
-                                height: "250px",
+                                height: "260px",
                                 overflowY: "auto",
                                 display: "flex",
                                 flexDirection: "column",
                                 gap: "12px",
                                 textAlign: "center",
                                 scrollbarWidth: "none",
-                                maskImage: "linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)",
-                                WebkitMaskImage: "linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)",
                             }}
                         >
                             {!track && !customQuery.trim() && (
@@ -784,17 +801,17 @@ function FloatingLyricsDock() {
                                                 onClick={() => copyLine(line.text)}
                                                 title="Click to copy line"
                                                 style={{
-                                                    fontSize: isCurrent ? "16.5px" : "13.5px",
+                                                    fontSize: isCurrent ? "16px" : "13.5px",
                                                     fontWeight: isCurrent ? 800 : 500,
                                                     color: isCurrent
                                                         ? "#ffffff"
                                                         : isPast
-                                                          ? "rgba(255, 255, 255, 0.35)"
-                                                          : "rgba(255, 255, 255, 0.55)",
-                                                    transform: isCurrent ? "scale(1.04)" : "scale(1)",
+                                                          ? "rgba(255, 255, 255, 0.38)"
+                                                          : "rgba(255, 255, 255, 0.62)",
+                                                    transform: isCurrent ? "scale(1.03)" : "scale(1)",
                                                     textShadow: isCurrent ? "0 2px 14px rgba(255, 255, 255, 0.35)" : "none",
-                                                    transition: "all 0.25s cubic-bezier(0.22, 1, 0.36, 1)",
-                                                    lineHeight: 1.4,
+                                                    transition: "all 0.22s ease",
+                                                    lineHeight: 1.45,
                                                     cursor: "pointer",
                                                     padding: "2px 4px",
                                                 }}
@@ -814,9 +831,9 @@ function FloatingLyricsDock() {
                                         whiteSpace: "pre-wrap",
                                         textAlign: "left",
                                         lineHeight: 1.55,
-                                        color: "rgba(255, 255, 255, 0.9)",
+                                        color: "rgba(255, 255, 255, 0.92)",
                                         userSelect: "text",
-                                        padding: "8px 0",
+                                        padding: "4px 0",
                                     }}
                                 >
                                     {plainLyrics}
