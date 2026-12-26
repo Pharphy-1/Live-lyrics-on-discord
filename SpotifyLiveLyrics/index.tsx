@@ -41,13 +41,12 @@ interface LyricsResult {
     quality: number;
 }
 
-interface OsPlaybackAnchor {
+interface SpotifyAnchor {
     active: boolean;
     playing: boolean;
     basePositionMs: number;
     sampledAt: number;
     durationMs: number;
-    mode: "spotify-api" | "windows-os" | "none";
 }
 
 const lyricsCache = new Map<string, LyricsResult>();
@@ -559,7 +558,7 @@ function FloatingLyricsDock() {
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
-    const [syncMode, setSyncMode] = useState<"spotify-api" | "windows-os" | "none">("none");
+    const [isSpotifyDirect, setIsSpotifyDirect] = useState<boolean>(false);
     const [isPaused, setIsPaused] = useState<boolean>(false);
     const [localOffsetMs, setLocalOffsetMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
@@ -579,53 +578,54 @@ function FloatingLyricsDock() {
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
     const trackRef = useRef<TrackInfo | null>(null);
-    const osAnchorRef = useRef<OsPlaybackAnchor>({
+    const spotifyAnchorRef = useRef<SpotifyAnchor>({
         active: false,
         playing: false,
         basePositionMs: 0,
         sampledAt: 0,
         durationMs: 0,
-        mode: "none",
     });
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
     useEffect(() => {
-        if (!Native?.getSystemPlaybackState) return;
+        if (!spotifySpDcCookie.trim() || !Native?.getSpotifyPlayerState) {
+            spotifyAnchorRef.current.active = false;
+            setIsSpotifyDirect(false);
+            setIsPaused(false);
+            return;
+        }
 
         let active = true;
-        const pollIntervalMs = spotifySpDcCookie.trim() ? 450 : 150;
-
-        const pollState = async () => {
+        const pollSpotify = async () => {
             if (!active) return;
             try {
-                const state = await Native.getSystemPlaybackState(spotifySpDcCookie);
+                const state = await Native.getSpotifyPlayerState(spotifySpDcCookie);
                 if (!active) return;
 
                 if (state?.available && state.durationMs > 0) {
-                    osAnchorRef.current = {
+                    spotifyAnchorRef.current = {
                         active: true,
                         playing: state.playing,
                         basePositionMs: state.positionMs,
                         sampledAt: state.sampledAt || Date.now(),
                         durationMs: state.durationMs,
-                        mode: state.mode || "windows-os",
                     };
-                    setSyncMode(state.mode || "windows-os");
+                    setIsSpotifyDirect(true);
                     setIsPaused(!state.playing);
                 } else {
-                    osAnchorRef.current.active = false;
-                    setSyncMode("none");
+                    spotifyAnchorRef.current.active = false;
+                    setIsSpotifyDirect(false);
                     setIsPaused(false);
                 }
             } catch {
-                osAnchorRef.current.active = false;
-                setSyncMode("none");
+                spotifyAnchorRef.current.active = false;
+                setIsSpotifyDirect(false);
             }
         };
 
-        pollState();
-        const timer = setInterval(pollState, pollIntervalMs);
+        pollSpotify();
+        const timer = setInterval(pollSpotify, 500);
         return () => {
             active = false;
             clearInterval(timer);
@@ -656,16 +656,12 @@ function FloatingLyricsDock() {
                     setTrack(current);
                 }
 
-                const anchor = osAnchorRef.current;
-                let rawPosMs: number;
-
-                if (anchor.active) {
-                    rawPosMs = anchor.playing
+                const anchor = spotifyAnchorRef.current;
+                const rawPosMs = anchor.active
+                    ? anchor.playing
                         ? anchor.basePositionMs + (Date.now() - anchor.sampledAt)
-                        : anchor.basePositionMs;
-                } else {
-                    rawPosMs = Date.now() - current.start;
-                }
+                        : anchor.basePositionMs
+                    : Date.now() - current.start;
 
                 const nowElapsed = Math.max(0, rawPosMs + totalOffset);
                 setElapsedMs(nowElapsed);
@@ -783,8 +779,8 @@ function FloatingLyricsDock() {
     };
 
     const durationMs =
-        osAnchorRef.current.active && osAnchorRef.current.durationMs > 0
-            ? osAnchorRef.current.durationMs
+        spotifyAnchorRef.current.active && spotifyAnchorRef.current.durationMs > 0
+            ? spotifyAnchorRef.current.durationMs
             : track
               ? Math.max(1, track.end - track.start)
               : 1;
@@ -1053,12 +1049,8 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     <span>{formatTime(elapsedMs)}</span>
-                                    <span style={{ color: syncMode !== "none" ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
-                                        {syncMode === "spotify-api"
-                                            ? "● Spotify Direct Sync"
-                                            : syncMode === "windows-os"
-                                              ? "● PC OS Sync"
-                                              : "Cloud Sync"}
+                                    <span style={{ color: isSpotifyDirect ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
+                                        {isSpotifyDirect ? "● Spotify Direct Sync" : "Discord Presence Sync"}
                                     </span>
                                     <span>{formatTime(durationMs)}</span>
                                 </div>
@@ -1320,7 +1312,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Direct Spotify API & OS-locked word-by-word karaoke lyrics.",
+    description: "Direct Spotify API & Discord Presence synced word-by-word karaoke lyrics.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
