@@ -105,8 +105,8 @@ async function fetchWithTimeout(url: string, timeoutMs = 1800): Promise<Response
 
 function cleanTrackTitle(title: string): string {
     return title
-        .replace(/\s*\([^)]*(?:feat|ft|remaster|version|edit|mix|live|deluxe|bonus)[^)]*\)/gi, "")
-        .replace(/\s*-\s*(?:remaster|single|live|acoustic|radio edit|deluxe).*$/i, "")
+        .replace(/\s*\([^)]*(?:feat|ft|remaster|version|edit|mix|live|deluxe|bonus|cover)[^)]*\)/gi, "")
+        .replace(/\s*-\s*(?:remaster|single|live|acoustic|radio edit|deluxe|cover).*$/i, "")
         .trim();
 }
 
@@ -237,8 +237,9 @@ function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[]
 
     if (rawLines.length === 0 || durationMs <= 0) return [];
 
-    const startPad = durationMs * 0.05;
-    const usableDuration = durationMs * 0.90;
+    // Start immediately (0.5s) instead of waiting 10 seconds
+    const startPad = 500;
+    const usableDuration = Math.max(1000, durationMs - 2500);
     const step = usableDuration / rawLines.length;
 
     return rawLines.map((text, i) => {
@@ -430,6 +431,7 @@ function streamAllLyrics(
             );
         }
 
+        // Exact artist+title AND title-only (catches covers like CottontailVA -> original LRCLIB timestamps!)
         racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
         if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
         racers.push(fetchDirectLyrist(title, artist));
@@ -523,7 +525,6 @@ function streamAllLyrics(
 }
 
 function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPlaying: boolean; mode: "spotify-store" | "presence" } | null {
-    // 1. Direct Vencord SpotifyStore (exact millisecond socket position)
     try {
         const storeTrack = SpotifyStore?.track;
         if (storeTrack?.id) {
@@ -551,7 +552,6 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
         }
     } catch {}
 
-    // 2. Discord PresenceStore fallback
     try {
         const userId = UserStore?.getCurrentUser?.()?.id;
         if (!userId || !PresenceStore?.getActivities) return null;
