@@ -1,4 +1,3 @@
-import { ChildProcessWithoutNullStreams, spawn } from "child_process";
 import { IpcMainInvokeEvent, net } from "electron";
 
 export interface NativeLyricsResult {
@@ -7,126 +6,18 @@ export interface NativeLyricsResult {
     source: string;
 }
 
-export interface SystemPlaybackState {
+export interface SpotifyPlayerState {
     available: boolean;
     playing: boolean;
     positionMs: number;
     durationMs: number;
     trackId: string;
-    title: string;
-    artist: string;
     sampledAt: number;
-    mode: "spotify-api" | "windows-os" | "none";
 }
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 let cachedSpotifyToken: { token: string; expiresAt: number; cookie: string } | null = null;
-let lastSmtcState: SystemPlaybackState = {
-    available: false,
-    playing: false,
-    positionMs: 0,
-    durationMs: 0,
-    trackId: "",
-    title: "",
-    artist: "",
-    sampledAt: 0,
-    mode: "none",
-};
-
-let psWorker: ChildProcessWithoutNullStreams | null = null;
-let psBuffer = "";
-
-const PERSISTENT_SMTC_SCRIPT = `
-$ErrorActionPreference = 'SilentlyContinue'
-[void][Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
-})[0]
-
-function Await($WinRtTask, $ResultType) {
-    $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-    $netTask.Wait(1000) | Out-Null
-    return $netTask.Result
-}
-
-$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-
-while ($true) {
-    try {
-        $sessions = $mgr.GetSessions()
-        $target = $null
-        foreach ($s in $sessions) {
-            if ($s.SourceAppUserModelId -match 'Spotify') { $target = $s; break }
-        }
-        if (-not $target) { $target = $mgr.GetCurrentSession() }
-
-        if ($target) {
-            $pb = $target.GetPlaybackInfo()
-            $tl = $target.GetTimelineProperties()
-            $playing = ($pb.PlaybackStatus.ToString() -eq 'Playing')
-            $posMs = [math]::Round($tl.Position.TotalMilliseconds)
-            $durMs = [math]::Round($tl.EndTime.TotalMilliseconds)
-            Write-Output ("SMTC|" + $playing + "|" + $posMs + "|" + $durMs)
-        } else {
-            Write-Output "SMTC|False|0|0"
-        }
-    } catch {
-        Write-Output "SMTC|False|0|0"
-    }
-    Start-Sleep -Milliseconds 100
-}
-`;
-
-function ensureSmtcWorker() {
-    if (process.platform !== "win32" || psWorker) return;
-
-    try {
-        psWorker = spawn(
-            "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", PERSISTENT_SMTC_SCRIPT],
-            { windowsHide: true }
-        );
-
-        psWorker.stdout.on("data", (chunk: Buffer) => {
-            psBuffer += chunk.toString("utf8");
-            const lines = psBuffer.split(/\r?\n/);
-            psBuffer = lines.pop() || "";
-
-            for (const line of lines) {
-                if (!line.startsWith("SMTC|")) continue;
-                const [, playingStr, posStr, durStr] = line.split("|");
-                const playing = playingStr === "True";
-                const posMs = Number(posStr) || 0;
-                const durMs = Number(durStr) || 0;
-
-                if (durMs > 0) {
-                    lastSmtcState = {
-                        available: true,
-                        playing,
-                        positionMs: posMs,
-                        durationMs: durMs,
-                        trackId: "",
-                        title: "",
-                        artist: "",
-                        sampledAt: Date.now(),
-                        mode: "windows-os",
-                    };
-                } else {
-                    lastSmtcState = { ...lastSmtcState, available: false, mode: "none" };
-                }
-            }
-        });
-
-        psWorker.on("exit", () => {
-            psWorker = null;
-        });
-    } catch {
-        psWorker = null;
-    }
-}
 
 function makeUrl(host: string, pathParts: string[], query?: Record<string, string>, protocol = "https"): string {
     const u = new URL(`${protocol}://${host}`);
@@ -190,45 +81,45 @@ async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
     return null;
 }
 
-// Queries Spotify's live player state directly if sp_dc cookie is set; otherwise uses Windows OS SMTC
-export async function getSystemPlaybackState(_: IpcMainInvokeEvent, spDc = ""): Promise<SystemPlaybackState> {
-    if (spDc && spDc.trim()) {
-        const token = await getSpotifyAccessToken(spDc);
-        if (token) {
-            const reqStart = Date.now();
-            const raw = await electronGet(
-                makeUrl("spotify.com", ["v1", "me", "player"]),
-                {
-                    Authorization: `Bearer ${token}`,
-                    Accept: "application/json",
-                },
-                1500
-            );
-            const reqEnd = Date.now();
-            if (raw) {
-                try {
-                    const data = JSON.parse(raw);
-                    if (data?.item && typeof data.progress_ms === "number") {
-                        const rttHalf = Math.round((reqEnd - reqStart) / 2);
-                        return {
-                            available: true,
-                            playing: Boolean(data.is_playing),
-                            positionMs: data.progress_ms + (data.is_playing ? rttHalf : 0),
-                            durationMs: Number(data.item.duration_ms) || 0,
-                            trackId: data.item.id || "",
-                            title: data.item.name || "",
-                            artist: Array.isArray(data.item.artists) ? data.item.artists.map((a: any) => a.name).join(", ") : "",
-                            sampledAt: reqEnd,
-                            mode: "spotify-api",
-                        };
-                    }
-                } catch {}
-            }
-        }
+export async function getSpotifyPlayerState(_: IpcMainInvokeEvent, spDc = ""): Promise<SpotifyPlayerState> {
+    if (!spDc || !spDc.trim()) {
+        return { available: false, playing: false, positionMs: 0, durationMs: 0, trackId: "", sampledAt: 0 };
     }
 
-    ensureSmtcWorker();
-    return lastSmtcState;
+    const token = await getSpotifyAccessToken(spDc);
+    if (!token) {
+        return { available: false, playing: false, positionMs: 0, durationMs: 0, trackId: "", sampledAt: 0 };
+    }
+
+    const reqStart = Date.now();
+    const raw = await electronGet(
+        makeUrl("spotify.com", ["v1", "me", "player"]),
+        {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+        },
+        1500
+    );
+    const reqEnd = Date.now();
+
+    if (raw) {
+        try {
+            const data = JSON.parse(raw);
+            if (data?.item && typeof data.progress_ms === "number") {
+                const rttHalf = Math.round((reqEnd - reqStart) / 2);
+                return {
+                    available: true,
+                    playing: Boolean(data.is_playing),
+                    positionMs: data.progress_ms + (data.is_playing ? rttHalf : 0),
+                    durationMs: Number(data.item.duration_ms) || 0,
+                    trackId: data.item.id || "",
+                    sampledAt: reqEnd,
+                };
+            }
+        } catch {}
+    }
+
+    return { available: false, playing: false, positionMs: 0, durationMs: 0, trackId: "", sampledAt: 0 };
 }
 
 function decodeHtml(str: string): string {
