@@ -54,8 +54,8 @@ interface ScatteredChar {
 }
 
 interface ScatteredLineLayout {
-    baseX: number; // percentage
-    baseY: number; // percentage
+    baseX: number;
+    baseY: number;
     tilt: number;
     chars: ScatteredChar[];
 }
@@ -79,7 +79,8 @@ const DEFAULT_PALETTE: CoverPalette = {
     glow: "rgba(212, 56, 44, 0.85)",
 };
 
-const LINGER_DURATION_MS = 1150;
+const LINGER_DURATION_MS = 3200;
+const MAX_LINGERING_LINES = 4;
 
 const lyricsCache = new Map<string, LyricsResult>();
 const paletteCache = new Map<string, CoverPalette>();
@@ -211,7 +212,12 @@ function getCharAdvance(ch: string): number {
     return 14.5;
 }
 
-function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: number, avoidY?: number): ScatteredLineLayout {
+function buildScatteredLayout(
+    line: LyricLine,
+    lineIndex: number,
+    overlayScale: number,
+    occupiedYs: number[] = []
+): ScatteredLineLayout {
     const rand = seededRandom((line.time || 1) + lineIndex * 9973);
     const s = Math.max(0.4, overlayScale || 1);
 
@@ -219,11 +225,20 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: 
     const chars: ScatteredChar[] = [];
 
     const pickY = () => {
-        let candidate = 16 + rand() * 64;
-        if (typeof avoidY === "number" && Math.abs(candidate - avoidY) < 16) {
-            candidate = avoidY > 48 ? 16 + rand() * 26 : 56 + rand() * 24;
+        let bestCandidate = 14 + rand() * 68;
+        let bestMinDist = -1;
+
+        for (let attempt = 0; attempt < 12; attempt++) {
+            const candidate = 14 + rand() * 68;
+            if (occupiedYs.length === 0) return candidate;
+            const minDist = Math.min(...occupiedYs.map(y => Math.abs(candidate - y)));
+            if (minDist >= 14) return candidate;
+            if (minDist > bestMinDist) {
+                bestMinDist = minDist;
+                bestCandidate = candidate;
+            }
         }
-        return candidate;
+        return bestCandidate;
     };
 
     if (line.isInstrumental) {
@@ -686,7 +701,7 @@ function FloatingLyricsDock() {
     const [loading, setLoading] = useState<boolean>(false);
     const [activeIndex, setActiveIndex] = useState<number>(-1);
     const [copiedToast, setCopiedToast] = useState<string | null>(null);
-    const [fadingScatter, setFadingScatter] = useState<FadingScatterEntry | null>(null);
+    const [fadingScatters, setFadingScatters] = useState<FadingScatterEntry[]>([]);
 
     const [pos, setPos] = useState({ x: 150, y: 46 });
     const [dragging, setDragging] = useState(false);
@@ -695,9 +710,20 @@ function FloatingLyricsDock() {
     const activeLineRef = useRef<HTMLDivElement | null>(null);
     const trackRef = useRef<TrackInfo | null>(null);
     const prevActiveRef = useRef<{ line: LyricLine; layout: ScatteredLineLayout; id: string } | null>(null);
+    const occupiedYsRef = useRef<number[]>([]);
+    const lingerTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
     const totalOffset = timeOffsetMs + localOffsetMs;
     const scaleFactor = Math.max(0.4, minimizedOverlayScale || 1);
+
+    useEffect(() => {
+        return () => {
+            for (const timer of lingerTimersRef.current.values()) {
+                clearTimeout(timer);
+            }
+            lingerTimersRef.current.clear();
+        };
+    }, []);
 
     useEffect(() => {
         let active = true;
@@ -719,13 +745,15 @@ function FloatingLyricsDock() {
             if (!live && prev) {
                 trackRef.current = null;
                 setTrack(null);
-                setFadingScatter(null);
+                setFadingScatters([]);
+                occupiedYsRef.current = [];
             } else if (live) {
                 const trackChanged = !prev || prev.syncId !== live.track.syncId || prev.title !== live.track.title;
                 if (trackChanged) {
                     trackRef.current = live.track;
                     prevActiveRef.current = null;
-                    setFadingScatter(null);
+                    setFadingScatters([]);
+                    occupiedYsRef.current = [];
                     setCustomQuery("");
                     setLocalOffsetMs(0);
                     setTrack(live.track);
@@ -781,7 +809,8 @@ function FloatingLyricsDock() {
         setIsEstimatedSync(false);
         setActiveIndex(-1);
         prevActiveRef.current = null;
-        setFadingScatter(null);
+        setFadingScatters([]);
+        occupiedYsRef.current = [];
 
         const searchTitle = customQuery.trim() ? customQuery.trim() : cleanTrackTitle(track!.title);
         const searchArtist = customQuery.trim() ? "" : track!.artist.split(";")[0].trim();
@@ -855,27 +884,41 @@ function FloatingLyricsDock() {
 
     const scatterLayout = useMemo(() => {
         if (!currentLine) return null;
-        return buildScatteredLayout(currentLine, activeIndex, scaleFactor, prevActiveRef.current?.layout.baseY);
+        return buildScatteredLayout(currentLine, activeIndex, scaleFactor, occupiedYsRef.current);
     }, [currentLine, activeIndex, scaleFactor]);
 
-    // Keep previous line lingering on screen and fading out smoothly when advancing
     useEffect(() => {
         if (!track || !currentLine || !scatterLayout) return;
         const currentId = `${track.syncId}-${activeIndex}`;
         const prev = prevActiveRef.current;
 
         if (prev && prev.id !== currentId) {
-            setFadingScatter({
-                id: prev.id,
+            const entryId = `${prev.id}-${Date.now()}`;
+            const newEntry: FadingScatterEntry = {
+                id: entryId,
                 line: prev.line,
                 layout: prev.layout,
                 fadedAtMs: Date.now(),
+            };
+
+            setFadingScatters(list => {
+                const updated = [...list.slice(-(MAX_LINGERING_LINES - 1)), newEntry];
+                occupiedYsRef.current = [scatterLayout.baseY, ...updated.map(e => e.layout.baseY)];
+                return updated;
             });
+
             const timer = setTimeout(() => {
-                setFadingScatter(curr => (curr?.id === prev.id ? null : curr));
+                setFadingScatters(curr => {
+                    const filtered = curr.filter(e => e.id !== entryId);
+                    occupiedYsRef.current = filtered.map(e => e.layout.baseY);
+                    return filtered;
+                });
+                lingerTimersRef.current.delete(entryId);
             }, LINGER_DURATION_MS);
-            prevActiveRef.current = { line: currentLine, layout: scatterLayout, id: currentId };
-            return () => clearTimeout(timer);
+
+            lingerTimersRef.current.set(entryId, timer);
+        } else {
+            occupiedYsRef.current = [scatterLayout.baseY];
         }
 
         prevActiveRef.current = { line: currentLine, layout: scatterLayout, id: currentId };
@@ -896,7 +939,7 @@ function FloatingLyricsDock() {
                 transform: `rotate(${layout.tilt}deg)`,
                 transformOrigin: "left center",
                 animation: isFadingOut
-                    ? `pmLineFadeOut ${LINGER_DURATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1) forwards`
+                    ? `pmLineFadeOut ${LINGER_DURATION_MS}ms cubic-bezier(0.25, 0.1, 0.25, 1) forwards`
                     : "none",
             }}
         >
@@ -981,20 +1024,19 @@ function FloatingLyricsDock() {
                         filter: blur(0px);
                         margin-top: 0px;
                     }
-                    45% {
-                        opacity: 0.88;
+                    55% {
+                        opacity: 0.92;
                         filter: blur(0px);
-                        margin-top: -3px;
+                        margin-top: -2px;
                     }
                     100% {
                         opacity: 0;
                         filter: blur(4px);
-                        margin-top: -12px;
+                        margin-top: -14px;
                     }
                 }
             `}</style>
 
-            {/* Limbus / LoR-inspired Kinetic Typography Overlay when minimized */}
             {!isOpen && minimizedScatterOverlay && track && (
                 <div
                     style={{
@@ -1005,13 +1047,14 @@ function FloatingLyricsDock() {
                         overflow: "hidden",
                     }}
                 >
-                    {fadingScatter &&
+                    {fadingScatters.map(entry =>
                         renderScatteredGroup(
-                            fadingScatter.line,
-                            fadingScatter.layout,
-                            `fading-${fadingScatter.id}`,
+                            entry.line,
+                            entry.layout,
+                            `fading-${entry.id}`,
                             true
-                        )}
+                        )
+                    )}
                     {scatterLayout &&
                         currentLine &&
                         renderScatteredGroup(
@@ -1023,7 +1066,6 @@ function FloatingLyricsDock() {
                 </div>
             )}
 
-            {/* Top-left Pill Toggle Button */}
             <button
                 onClick={() => setIsOpen(o => !o)}
                 title={
@@ -1610,33 +1652,29 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore & Presence.",
-    authors: [{ name: "Pharphy", id: 1269662489658785895n }],
-    settings,
-
-    start() {
-        document.getElementById("vc-floating-lyrics-dock")?.remove();
-        container = document.createElement("div");
-        container.id = "vc-floating-lyrics-dock";
-        const target = document.getElementById("app-mount") || document.body;
-        target.appendChild(container);
-
-        const anyCommon = WebpackCommon as any;
-        const createRootFn =
-            anyCommon.createRoot ||
-            anyCommon.ReactDOMClient?.createRoot ||
-            anyCommon.ReactDOM?.createRoot ||
-            ReactDOMClientLazy?.createRoot;
-
-        if (typeof createRootFn === "function") {
+    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into VencordSpotifyStore & Presence.",
+authors: [{ name: "Pharphy", id: 1269662489658785895n }],
+settings,
+start() {
+document.getElementById("vc-floating-lyrics-dock")?.remove();
+container = document.createElement("div");
+container.id = "vc-floating-lyrics-dock";
+const target = document.getElementById("app-mount") || document.body;
+target.appendChild(container);
+const anyCommon = WebpackCommon as any;
+const createRootFn =
+anyCommon.createRoot ||
+anyCommon.ReactDOMClient?.createRoot ||
+anyCommon.ReactDOM?.createRoot ||
+ReactDOMClientLazy?.createRoot;
+if (typeof createRootFn === "function") {
 root = createRootFn(container);
-root.render();
+root.render(<FloatingLyricsDock />);
 } else if (typeof anyCommon.ReactDOM?.render === "function") {
-anyCommon.ReactDOM.render(, container);
+anyCommon.ReactDOM.render(<FloatingLyricsDock />, container);
 } else {
 throw new Error("Could not locate React createRoot or render in Discord");
-}
-},
+}},
 stop() {
 const anyCommon = WebpackCommon as any;
 if (root) {
