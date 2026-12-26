@@ -59,10 +59,10 @@ async function fromLrclib(title: string, artist: string, album: string, duration
         duration: String(durationSec),
     });
 
-    let res = await safeFetch(`https://lrclib.net{exactParams.toString()}`);
+    let res = await safeFetch("https://lrclib.net?" + exactParams.toString());
     if (!res || !res.ok) {
         const searchParams = new URLSearchParams({ q: `${title} ${artist}`.trim() });
-        const searchRes = await safeFetch(`https://lrclib.net{searchParams.toString()}`);
+        const searchRes = await safeFetch("https://lrclib.net?" + searchParams.toString());
         if (searchRes?.ok) {
             const list = await searchRes.json();
             if (Array.isArray(list) && list.length > 0) {
@@ -83,18 +83,20 @@ async function fromLrclib(title: string, artist: string, album: string, duration
 // 2. NetEase Cloud Music (Synced)
 async function fromNetease(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const q = encodeURIComponent(`${title} ${artist}`.trim());
-    const searchRes = await safeFetch(`https://163.com{q}&type=1&offset=0&total=true&limit=3`, {
-        Referer: "https://163.com",
-    });
+    const searchRes = await safeFetch(
+        "https://163.com" + q + "&type=1&offset=0&total=true&limit=3",
+        { Referer: "https://163.com" }
+    );
     if (!searchRes?.ok) return null;
 
     const searchJson = await searchRes.json();
     const songId = searchJson?.result?.songs?.[0]?.id;
     if (!songId) return null;
 
-    const lyricRes = await safeFetch(`https://163.com{songId}&lv=1&kv=1&tv=-1`, {
-        Referer: "https://163.com",
-    });
+    const lyricRes = await safeFetch(
+        "https://163.com" + songId + "&lv=1&kv=1&tv=-1",
+        { Referer: "https://163.com" }
+    );
     if (!lyricRes?.ok) return null;
 
     const lyricJson = await lyricRes.json();
@@ -107,9 +109,10 @@ async function fromNetease(title: string, artist: string): Promise<NativeLyricsR
 // 3. QQ Music (Synced)
 async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const w = encodeURIComponent(`${title} ${artist}`.trim());
-    const searchRes = await safeFetch(`https://qq.com{w}&format=json`, {
-        Referer: "https://qq.com",
-    });
+    const searchRes = await safeFetch(
+        "https://qq.com" + w + "&format=json&n=3",
+        { Referer: "https://qq.com" }
+    );
     if (!searchRes?.ok) return null;
 
     const searchJson = await searchRes.json();
@@ -117,7 +120,7 @@ async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsR
     if (!songmid) return null;
 
     const lyricRes = await safeFetch(
-        `https://qq.com{songmid}&format=json&nobase64=1`,
+        "https://qq.com" + songmid + "&format=json&nobase64=1",
         { Referer: "https://qq.com" }
     );
     if (!lyricRes?.ok) return null;
@@ -131,7 +134,7 @@ async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsR
 // 4. Kugou Music (Synced)
 async function fromKugou(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const keyword = encodeURIComponent(artist ? `${artist} - ${title}` : title);
-    const searchRes = await safeFetch(`http://kugou.com{keyword}`);
+    const searchRes = await safeFetch("http://kugou.com" + keyword);
     if (!searchRes?.ok) return null;
 
     const searchJson = await searchRes.json();
@@ -139,7 +142,7 @@ async function fromKugou(title: string, artist: string): Promise<NativeLyricsRes
     if (!candidate?.id || !candidate?.accesskey) return null;
 
     const dlRes = await safeFetch(
-        `http://kugou.com{candidate.id}&accesskey=${candidate.accesskey}&fmt=lrc&charset=utf8`
+        "http://kugou.com" + candidate.id + "&accesskey=" + candidate.accesskey + "&fmt=lrc&charset=utf8"
     );
     if (!dlRes?.ok) return null;
 
@@ -153,7 +156,7 @@ async function fromKugou(title: string, artist: string): Promise<NativeLyricsRes
 // 5. Genius.com
 async function fromGenius(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const q = encodeURIComponent(`${title} ${artist}`.trim());
-    const searchRes = await safeFetch(`https://genius.com{q}`);
+    const searchRes = await safeFetch("https://genius.com" + q);
     if (!searchRes?.ok) return null;
 
     const searchJson = await searchRes.json();
@@ -182,14 +185,14 @@ async function fromGenius(title: string, artist: string): Promise<NativeLyricsRe
 // 6. Musixmatch
 async function fromMusixmatch(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const q = encodeURIComponent(`${title} ${artist}`.trim());
-    const searchRes = await safeFetch(`https://musixmatch.com{q}`);
+    const searchRes = await safeFetch("https://musixmatch.com" + q);
     if (!searchRes?.ok) return null;
 
     const searchHtml = await searchRes.text();
     const linkMatch = searchHtml.match(/href="(\/lyrics\/[^"]+)"/i);
     if (!linkMatch) return null;
 
-    const pageRes = await safeFetch(`https://musixmatch.com${linkMatch[1]}`);
+    const pageRes = await safeFetch("https://musixmatch.com" + linkMatch[1]);
     if (!pageRes?.ok) return null;
 
     const pageHtml = await pageRes.text();
@@ -217,7 +220,7 @@ async function fromAZLyrics(title: string, artist: string): Promise<NativeLyrics
     const titleSlug = slugifyAZ(title);
     if (!artistSlug || !titleSlug) return null;
 
-    const res = await safeFetch(`https://azlyrics.com{artistSlug}/${titleSlug}.html`);
+    const res = await safeFetch("https://azlyrics.com" + artistSlug + "/" + titleSlug + ".html");
     if (!res?.ok) return null;
 
     const html = await res.text();
@@ -231,7 +234,7 @@ async function fromAZLyrics(title: string, artist: string): Promise<NativeLyrics
 // 8. Lyrics.ovh
 async function fromLyricsOvh(title: string, artist: string): Promise<NativeLyricsResult | null> {
     if (!artist) return null;
-    const res = await safeFetch(`https://lyrics.ovh{encodeURIComponent(artist)}/${encodeURIComponent(title)}`);
+    const res = await safeFetch("https://lyrics.ovh" + encodeURIComponent(artist) + "/" + encodeURIComponent(title));
     if (!res?.ok) return null;
     const data = await res.json();
     return data?.lyrics ? { syncedLrc: null, plain: data.lyrics.trim(), source: "lyrics.ovh" } : null;
@@ -241,7 +244,7 @@ async function fromLyricsOvh(title: string, artist: string): Promise<NativeLyric
 async function fromChartLyrics(title: string, artist: string): Promise<NativeLyricsResult | null> {
     if (!artist) return null;
     const res = await safeFetch(
-        `http://chartlyrics.com{encodeURIComponent(artist)}&song=${encodeURIComponent(title)}`
+        "http://chartlyrics.com" + encodeURIComponent(artist) + "&song=" + encodeURIComponent(title)
     );
     if (!res?.ok) return null;
     const xml = await res.text();
@@ -253,8 +256,8 @@ async function fromChartLyrics(title: string, artist: string): Promise<NativeLyr
 // 10. Lyrist API
 async function fromLyrist(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const url = artist
-        ? `https://vercel.app{encodeURIComponent(title)}/${encodeURIComponent(artist)}`
-        : `https://vercel.app{encodeURIComponent(title)}`;
+        ? "https://vercel.app" + encodeURIComponent(title) + "/" + encodeURIComponent(artist)
+        : "https://vercel.app" + encodeURIComponent(title);
     const res = await safeFetch(url);
     if (!res?.ok) return null;
     const data = await res.json();
@@ -264,14 +267,14 @@ async function fromLyrist(title: string, artist: string): Promise<NativeLyricsRe
 // 11. LyricsFreak
 async function fromLyricsFreak(title: string, artist: string): Promise<NativeLyricsResult | null> {
     const q = encodeURIComponent(`${title} ${artist}`.trim());
-    const searchRes = await safeFetch(`https://lyricsfreak.com{q}`);
+    const searchRes = await safeFetch("https://lyricsfreak.com" + q);
     if (!searchRes?.ok) return null;
 
     const searchHtml = await searchRes.text();
     const linkMatch = searchHtml.match(/href="(\/[^"]+_[^"]+\.html)"/i);
     if (!linkMatch) return null;
 
-    const pageRes = await safeFetch(`https://lyricsfreak.com${linkMatch[1]}`);
+    const pageRes = await safeFetch("https://lyricsfreak.com" + linkMatch[1]);
     if (!pageRes?.ok) return null;
 
     const pageHtml = await pageRes.text();
@@ -288,7 +291,7 @@ async function fromSongLyrics(title: string, artist: string): Promise<NativeLyri
     const titleSlug = slugifyDash(title);
     if (!artistSlug || !titleSlug) return null;
 
-    const res = await safeFetch(`https://songlyrics.com{artistSlug}/${titleSlug}-lyrics/`);
+    const res = await safeFetch("https://songlyrics.com" + artistSlug + "/" + titleSlug + "-lyrics/");
     if (!res?.ok) return null;
 
     const html = await res.text();
