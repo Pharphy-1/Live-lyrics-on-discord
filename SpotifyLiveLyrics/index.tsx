@@ -10,9 +10,18 @@ const PresenceStore = findByPropsLazy("getActivities", "getState");
 const UserStore = findByPropsLazy("getCurrentUser", "getUser");
 const ReactDOMClientLazy = findByPropsLazy("createRoot", "hydrateRoot");
 
+interface WordToken {
+    time: number;
+    endTime: number;
+    word: string;
+}
+
 interface LyricLine {
     time: number;
+    endTime: number;
     text: string;
+    words: WordToken[];
+    hasNativeWordSync: boolean;
 }
 
 interface TrackInfo {
@@ -29,15 +38,16 @@ interface LyricsResult {
     synced: LyricLine[];
     plain: string | null;
     source: string;
+    quality: number; // 3 = word-synced, 2 = line-synced, 1 = plain
 }
 
 const lyricsCache = new Map<string, LyricsResult>();
 
 const SOURCES = [
-    { id: "auto", label: "Auto (Fast Parallel)" },
+    { id: "auto", label: "Auto (Instant All-13 Race)" },
     { id: "spotify", label: "Spotify (Official)" },
     { id: "lrclib", label: "LRCLIB (Synced)" },
-    { id: "netease", label: "NetEase (Synced)" },
+    { id: "netease", label: "NetEase (Word/Line Sync)" },
     { id: "qqmusic", label: "QQ Music (Synced)" },
     { id: "kugou", label: "Kugou (Synced)" },
     { id: "genius", label: "Genius.com" },
@@ -53,13 +63,13 @@ const SOURCES = [
 const settings = definePluginSettings({
     spotifySpDcCookie: {
         type: OptionType.STRING,
-        description: "Optional: Paste your Spotify 'sp_dc' cookie from spotify.com to unlock official Spotify lyrics",
+        description: "Optional: Paste your Spotify 'sp_dc' cookie from spotify.com for official Spotify lyrics",
         default: "",
     },
     timeOffsetMs: {
         type: OptionType.NUMBER,
-        description: "Global lyrics sync offset in milliseconds (positive = earlier, negative = later)",
-        default: 0,
+        description: "Sync offset in ms (default +250ms compensates for Discord Rich Presence IPC latency)",
+        default: 250,
     },
     buttonLeftPx: {
         type: OptionType.NUMBER,
@@ -68,7 +78,7 @@ const settings = definePluginSettings({
     },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
-        description: "Automatically advance line-by-line on unsynced lyrics using track duration",
+        description: "Automatically animate word-by-word on unsynced lyrics using track duration",
         default: true,
     },
 });
@@ -84,7 +94,7 @@ function buildUrl(origin: string, pathParts: string[], query?: Record<string, st
     return u.toString();
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 2500): Promise<Response | null> {
+async function fetchWithTimeout(url: string, timeoutMs = 2200): Promise<Response | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -110,31 +120,110 @@ function formatTime(ms: number): string {
     return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
-function parseLRC(lrc: string): LyricLine[] {
-    const lines: LyricLine[] = [];
-    const tagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+function buildInterpolatedWords(text: string, startTime: number, endTime: number): WordToken[] {
+    const rawWords = text.split(/\s+/).filter(Boolean);
+    if (rawWords.length === 0) return [];
+
+    // Cap single-line singing window to 5.5s so long instrumental gaps don't stretch words awkwardly
+    const effectiveEnd = Math.min(endTime, startTime + Math.max(1200, Math.min(5500, endTime - startTime)));
+    const span = Math.max(300, effectiveEnd - startTime);
+
+    // Weight each word's duration by character length for natural vocal pacing
+    const weights = rawWords.map(w => Math.max(2, w.replace(/[^a-zA-Z0-9]/g, "").length));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+    let cursor = startTime;
+    return rawWords.map((word, idx) => {
+        const slice = (weights[idx] / totalWeight) * span;
+        const wStart = cursor;
+        const wEnd = cursor + slice;
+        cursor = wEnd;
+        return { time: wStart, endTime: wEnd, word };
+    });
+}
+
+// Parses both standard [mm:ss.xx] LRC and Enhanced <mm:ss.xx> Word-by-Word LRC
+function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
+    const rawEntries: { time: number; rawBody: string }[] = [];
+    const lineTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
 
     for (const rawLine of lrc.split(/\r?\n/)) {
-        const matches = [...rawLine.matchAll(tagRegex)];
+        const matches = [...rawLine.matchAll(lineTagRegex)];
         if (matches.length === 0) continue;
 
-        const text = rawLine.replace(tagRegex, "").trim();
-        if (!text) continue;
+        const body = rawLine.replace(lineTagRegex, "").trim();
+        if (!body) continue;
 
         for (const match of matches) {
             const minutes = parseInt(match[1], 10);
             const seconds = parseInt(match[2], 10);
             const msStr = (match[3] || "0").padEnd(3, "0").slice(0, 3);
             const ms = parseInt(msStr, 10);
-
-            lines.push({
+            rawEntries.push({
                 time: minutes * 60 * 1000 + seconds * 1000 + ms,
-                text,
+                rawBody: body,
             });
         }
     }
 
-    return lines.sort((a, b) => a.time - b.time);
+    rawEntries.sort((a, b) => a.time - b.time);
+
+    const wordTagRegex = /<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)/g;
+
+    return rawEntries.map((entry, idx) => {
+        const nextTime =
+            idx + 1 < rawEntries.length
+                ? rawEntries[idx + 1].time
+                : trackDurationMs > entry.time
+                  ? trackDurationMs
+                  : entry.time + 3500;
+
+        const wordMatches = [...entry.rawBody.matchAll(wordTagRegex)];
+        if (wordMatches.length > 0) {
+            const tokens: WordToken[] = [];
+            for (let i = 0; i < wordMatches.length; i++) {
+                const wm = wordMatches[i];
+                const wMin = parseInt(wm[1], 10);
+                const wSec = parseInt(wm[2], 10);
+                const wMs = parseInt((wm[3] || "0").padEnd(3, "0").slice(0, 3), 10);
+                const wTime = wMin * 60 * 1000 + wSec * 1000 + wMs;
+                const wText = wm[4].trim();
+                if (!wText) continue;
+
+                const nextWTime =
+                    i + 1 < wordMatches.length
+                        ? (() => {
+                              const n = wordMatches[i + 1];
+                              return (
+                                  parseInt(n[1], 10) * 60 * 1000 +
+                                  parseInt(n[2], 10) * 1000 +
+                                  parseInt((n[3] || "0").padEnd(3, "0").slice(0, 3), 10)
+                              );
+                          })()
+                        : nextTime;
+
+                tokens.push({ time: wTime, endTime: Math.max(wTime + 120, nextWTime), word: wText });
+            }
+
+            const cleanText = tokens.map(t => t.word).join(" ");
+            return {
+                time: entry.time,
+                endTime: nextTime,
+                text: cleanText,
+                words: tokens,
+                hasNativeWordSync: true,
+            };
+        }
+
+        const cleanText = entry.rawBody.replace(/<[^>]+>/g, "").trim();
+        return {
+            time: entry.time,
+            endTime: nextTime,
+            text: cleanText,
+            words: buildInterpolatedWords(cleanText, entry.time, nextTime),
+            hasNativeWordSync: false,
+        };
+    });
 }
 
 function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[] {
@@ -149,35 +238,28 @@ function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[]
     const usableDuration = durationMs * 0.90;
     const step = usableDuration / rawLines.length;
 
-    return rawLines.map((text, i) => ({
-        time: Math.round(startPad + i * step),
-        text,
-    }));
-}
-
-function firstHit(promises: Promise<LyricsResult | null>[]): Promise<LyricsResult | null> {
-    return new Promise(resolve => {
-        let pending = promises.length;
-        if (pending === 0) return resolve(null);
-
-        for (const p of promises) {
-            p.then(res => {
-                if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 20))) {
-                    resolve(res);
-                } else if (--pending === 0) {
-                    resolve(null);
-                }
-            }).catch(() => {
-                if (--pending === 0) resolve(null);
-            });
-        }
+    return rawLines.map((text, i) => {
+        const start = Math.round(startPad + i * step);
+        const end = Math.round(start + step);
+        return {
+            time: start,
+            endTime: end,
+            text,
+            words: buildInterpolatedWords(text, start, end),
+            hasNativeWordSync: false,
+        };
     });
 }
 
-async function fetchDirectLrclib(title: string, artist: string, album: string, durationSec: number): Promise<LyricsResult | null> {
-    const queries: Promise<LyricsResult | null>[] = [];
+async function fetchDirectLrclib(
+    title: string,
+    artist: string,
+    album: string,
+    durationSec: number,
+    durationMs: number
+): Promise<LyricsResult | null> {
+    const tasks: Promise<LyricsResult | null>[] = [];
 
-    // 1. Exact match (if artist + duration known)
     if (artist && durationSec > 0) {
         const exactUrl = buildUrl("https://lrclib.net", ["api", "get"], {
             track_name: title,
@@ -185,27 +267,33 @@ async function fetchDirectLrclib(title: string, artist: string, album: string, d
             album_name: album,
             duration: String(durationSec),
         });
-        queries.push(
-            fetchWithTimeout(exactUrl, 2200)
+        tasks.push(
+            fetchWithTimeout(exactUrl, 1800)
                 .then(r => (r && r.ok ? r.json() : null))
                 .then(data => {
                     if (data?.syncedLyrics) {
-                        const parsed = parseLRC(data.syncedLyrics);
-                        if (parsed.length > 0) return { synced: parsed, plain: data.plainLyrics || null, source: "LRCLIB (Synced)" };
+                        const parsed = parseLRC(data.syncedLyrics, durationMs);
+                        if (parsed.length > 0) {
+                            return {
+                                synced: parsed,
+                                plain: data.plainLyrics || null,
+                                source: "LRCLIB (Synced)",
+                                quality: parsed.some(l => l.hasNativeWordSync) ? 3 : 2,
+                            };
+                        }
                     }
-                    if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
+                    if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB", quality: 1 };
                     return null;
                 })
                 .catch(() => null)
         );
     }
 
-    // 2. Fuzzy search (Title + Artist, or Title alone)
     const searchUrl = buildUrl("https://lrclib.net", ["api", "search"], {
         q: `${title} ${artist}`.trim(),
     });
-    queries.push(
-        fetchWithTimeout(searchUrl, 2500)
+    tasks.push(
+        fetchWithTimeout(searchUrl, 2000)
             .then(r => (r && r.ok ? r.json() : null))
             .then(list => {
                 if (!Array.isArray(list) || list.length === 0) return null;
@@ -224,12 +312,13 @@ async function fetchDirectLrclib(title: string, artist: string, album: string, d
 
                 const best = pool[0];
                 if (best?.syncedLyrics) {
-                    const parsed = parseLRC(best.syncedLyrics);
+                    const parsed = parseLRC(best.syncedLyrics, durationMs);
                     if (parsed.length > 0) {
                         return {
                             synced: parsed,
                             plain: best.plainLyrics || null,
                             source: artist ? "LRCLIB (Synced)" : "LRCLIB (Title Match)",
+                            quality: parsed.some(l => l.hasNativeWordSync) ? 3 : 2,
                         };
                     }
                 }
@@ -238,6 +327,7 @@ async function fetchDirectLrclib(title: string, artist: string, album: string, d
                         synced: [],
                         plain: best.plainLyrics,
                         source: artist ? "LRCLIB" : "LRCLIB (Title Match)",
+                        quality: 1,
                     };
                 }
                 return null;
@@ -245,21 +335,13 @@ async function fetchDirectLrclib(title: string, artist: string, album: string, d
             .catch(() => null)
     );
 
-    // Run exact first for 400ms head start, then race both
-    if (queries.length === 2) {
-        const earlyExact = await Promise.race([
-            queries[0],
-            new Promise<null>(res => setTimeout(() => res(null), 450)),
-        ]);
-        if (earlyExact) return earlyExact;
-    }
-
-    return firstHit(queries);
+    const results = await Promise.all(tasks);
+    return results.find(r => r && r.quality >= 2) || results.find(Boolean) || null;
 }
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
     const parts = artist ? ["api", title, artist] : ["api", title];
-    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2500);
+    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2000);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -268,6 +350,7 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
                 synced: [],
                 plain: data.lyrics.trim(),
                 source: artist ? "Lyrist" : "Lyrist (Title Match)",
+                quality: 1,
             };
         }
     } catch {}
@@ -276,111 +359,132 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
 
 async function fetchDirectLyricsOvh(title: string, artist: string): Promise<LyricsResult | null> {
     if (!artist) return null;
-    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2500);
+    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2000);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
-        if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh" };
+        if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh", quality: 1 };
     } catch {}
     return null;
 }
 
-async function resolveAllLyrics(
+// Progressive instant resolver: fires all sources at once, renders the VERY FIRST hit in <300ms,
+// and seamlessly upgrades in-place if a synced/word-synced version arrives right after.
+function streamAllLyrics(
     title: string,
     artist: string,
     album: string,
-    durationSec: number,
+    durationMs: number,
     preferredSource: string,
     spotifyTrackId: string,
     spotifySpDc: string,
-    bypassCache = false
-): Promise<LyricsResult> {
+    bypassCache: boolean,
+    onUpdate: (res: LyricsResult, isFinal: boolean) => void
+): () => void {
+    let cancelled = false;
+    const durationSec = Math.round(durationMs / 1000);
     const cacheKey = `${preferredSource}:${spotifyTrackId}:${title.toLowerCase()}:${artist.toLowerCase()}`;
+
     if (!bypassCache && lyricsCache.has(cacheKey)) {
-        return lyricsCache.get(cacheKey)!;
+        onUpdate(lyricsCache.get(cacheKey)!, true);
+        return () => {
+            cancelled = true;
+        };
     }
 
-    let result: LyricsResult | null = null;
+    const racers: Promise<LyricsResult | null>[] = [];
 
     if (preferredSource === "lrclib") {
-        result = await fetchDirectLrclib(title, artist, album, durationSec);
-        if (!result && artist) result = await fetchDirectLrclib(title, "", "", durationSec);
+        racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
+        if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
     } else if (preferredSource === "lyrist") {
-        result = await fetchDirectLyrist(title, artist);
-        if (!result && artist) result = await fetchDirectLyrist(title, "");
+        racers.push(fetchDirectLyrist(title, artist));
+        if (artist) racers.push(fetchDirectLyrist(title, ""));
     } else if (preferredSource === "lyricsovh") {
-        result = await fetchDirectLyricsOvh(title, artist);
+        racers.push(fetchDirectLyricsOvh(title, artist));
     } else if (preferredSource === "auto") {
-        // Fast Wave 1: Race Official Spotify (if configured) + LRCLIB (Title+Artist) + LRCLIB (Title-only) simultaneously
-        const syncedWave: Promise<LyricsResult | null>[] = [
-            fetchDirectLrclib(title, artist, album, durationSec),
-        ];
-        if (artist) {
-            syncedWave.push(fetchDirectLrclib(title, "", "", durationSec));
-        }
-        if (spotifyTrackId && spotifySpDc.trim() && Native?.searchNativeLyrics) {
-            syncedWave.push(
-                Native.searchNativeLyrics(title, artist, "spotify", spotifyTrackId, spotifySpDc)
-                    .then(r =>
-                        r?.syncedLrc || r?.plain
-                            ? { synced: r.syncedLrc ? parseLRC(r.syncedLrc) : [], plain: r.plain, source: r.source }
-                            : null
-                    )
+        // Launch EVERY source simultaneously on tick 0
+        racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
+        if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
+        racers.push(fetchDirectLyrist(title, artist));
+        if (artist) racers.push(fetchDirectLyrist(title, ""));
+        racers.push(fetchDirectLyricsOvh(title, artist));
+
+        if (Native?.searchNativeLyrics) {
+            racers.push(
+                Native.searchNativeLyrics(title, artist, "auto", spotifyTrackId, spotifySpDc)
+                    .then(r => {
+                        if (!r?.syncedLrc && !r?.plain) return null;
+                        const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
+                        const q = parsed.some(l => l.hasNativeWordSync) ? 3 : parsed.length > 0 ? 2 : 1;
+                        return { synced: parsed, plain: r.plain, source: r.source, quality: q };
+                    })
                     .catch(() => null)
             );
         }
-
-        result = await firstHit(syncedWave);
-
-        // Fast Wave 2: If none of the fast synced endpoints hit, race all remaining native + web sources in parallel
-        if (!result) {
-            const fallbackWave: Promise<LyricsResult | null>[] = [
-                fetchDirectLyrist(title, artist),
-                fetchDirectLyricsOvh(title, artist),
-            ];
-            if (artist) {
-                fallbackWave.push(fetchDirectLyrist(title, ""));
-            }
-            if (Native?.searchNativeLyrics) {
-                fallbackWave.push(
-                    Native.searchNativeLyrics(title, artist, "auto", "", "")
-                        .then(r =>
-                            r?.syncedLrc || r?.plain
-                                ? { synced: r.syncedLrc ? parseLRC(r.syncedLrc) : [], plain: r.plain, source: r.source }
-                                : null
-                        )
-                        .catch(() => null)
-                );
-            }
-
-            result = await firstHit(fallbackWave);
-        }
     } else if (Native?.searchNativeLyrics) {
-        try {
-            let nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource, spotifyTrackId, spotifySpDc);
-            if (!nativeRes?.syncedLrc && !nativeRes?.plain && artist && preferredSource !== "spotify") {
-                nativeRes = await Native.searchNativeLyrics(title, "", preferredSource, "", "");
-            }
-            if (nativeRes?.syncedLrc || nativeRes?.plain) {
-                result = {
-                    synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
-                    plain: nativeRes.plain,
-                    source: nativeRes.source,
-                };
-            }
-        } catch {}
+        racers.push(
+            Native.searchNativeLyrics(title, artist, preferredSource, spotifyTrackId, spotifySpDc)
+                .then(r => {
+                    if (!r?.syncedLrc && !r?.plain) return null;
+                    const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
+                    const q = parsed.some(l => l.hasNativeWordSync) ? 3 : parsed.length > 0 ? 2 : 1;
+                    return { synced: parsed, plain: r.plain, source: r.source, quality: q };
+                })
+                .catch(() => null)
+        );
     }
 
-    const finalResult = result || {
-        synced: [],
-        plain: null,
-        source: preferredSource === "spotify" && !spotifySpDc.trim() ? "Set sp_dc cookie in Settings" : "None (Checked 13 sites)",
+    let bestSoFar: LyricsResult | null = null;
+    let pending = racers.length;
+
+    if (pending === 0) {
+        onUpdate({ synced: [], plain: null, source: "None", quality: 0 }, true);
+        return () => {
+            cancelled = true;
+        };
+    }
+
+    for (const p of racers) {
+        p.then(res => {
+            if (cancelled) return;
+            pending--;
+
+            if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 15))) {
+                if (!bestSoFar || res.quality > bestSoFar.quality) {
+                    bestSoFar = res;
+                    lyricsCache.set(cacheKey, bestSoFar);
+                    onUpdate(bestSoFar, pending === 0 || bestSoFar.quality === 3);
+                }
+            }
+
+            if (pending === 0 && !bestSoFar) {
+                onUpdate(
+                    {
+                        synced: [],
+                        plain: null,
+                        source:
+                            preferredSource === "spotify" && !spotifySpDc.trim()
+                                ? "Set sp_dc cookie in Settings"
+                                : "None (Checked 13 sites)",
+                        quality: 0,
+                    },
+                    true
+                );
+            } else if (pending === 0 && bestSoFar) {
+                onUpdate(bestSoFar, true);
+            }
+        }).catch(() => {
+            if (cancelled) return;
+            if (--pending === 0 && !bestSoFar) {
+                onUpdate({ synced: [], plain: null, source: "None", quality: 0 }, true);
+            }
+        });
+    }
+
+    return () => {
+        cancelled = true;
     };
-
-    if (finalResult.synced.length > 0 || finalResult.plain) {
-        lyricsCache.set(cacheKey, finalResult);
-    }
-    return finalResult;
 }
 
 function getCurrentSpotifyTrack(): TrackInfo | null {
@@ -438,28 +542,35 @@ function FloatingLyricsDock() {
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
+    const trackRef = useRef<TrackInfo | null>(null);
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
-    // 100ms high-precision sync loop (immediately reacts to song seeks, pauses, and track changes)
+    // 60fps requestAnimationFrame clock for silky word-by-word karaoke progression
     useEffect(() => {
-        const interval = setInterval(() => {
+        let rafId: number;
+
+        const tick = () => {
             const current = getCurrentSpotifyTrack();
-            setTrack(prev => {
-                if (!current) return null;
-                if (!prev || prev.syncId !== current.syncId || prev.title !== current.title) {
+            const prev = trackRef.current;
+
+            if (!current && prev) {
+                trackRef.current = null;
+                setTrack(null);
+            } else if (current) {
+                const trackChanged = !prev || prev.syncId !== current.syncId || prev.title !== current.title;
+                const seeked = prev && (prev.start !== current.start || prev.end !== current.end);
+
+                if (trackChanged) {
+                    trackRef.current = current;
                     setCustomQuery("");
                     setLocalOffsetMs(0);
-                    return current;
+                    setTrack(current);
+                } else if (seeked) {
+                    trackRef.current = current;
+                    setTrack(current);
                 }
-                // Update timestamps in-place if the user scrubbed/seeked within the same song
-                if (prev.start !== current.start || prev.end !== current.end) {
-                    return current;
-                }
-                return prev;
-            });
 
-            if (current) {
                 const nowElapsed = Math.max(0, Date.now() - current.start + totalOffset);
                 setElapsedMs(nowElapsed);
 
@@ -472,12 +583,15 @@ function FloatingLyricsDock() {
                             break;
                         }
                     }
-                    setActiveIndex(idx);
+                    setActiveIndex(prevIdx => (prevIdx !== idx ? idx : prevIdx));
                 }
             }
-        }, 100);
 
-        return () => clearInterval(interval);
+            rafId = requestAnimationFrame(tick);
+        };
+
+        rafId = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(rafId);
     }, [syncedLines, totalOffset, customQuery]);
 
     useEffect(() => {
@@ -498,7 +612,6 @@ function FloatingLyricsDock() {
             return;
         }
 
-        let cancelled = false;
         setLoading(true);
         setSyncedLines([]);
         setPlainLyrics(null);
@@ -509,48 +622,44 @@ function FloatingLyricsDock() {
         const searchArtist = customQuery.trim() ? "" : track!.artist.split(";")[0].trim();
         const searchAlbum = track?.album || "";
         const durationMs = track ? Math.max(0, track.end - track.start) : 0;
-        const durationSec = Math.round(durationMs / 1000);
         const trackId = customQuery.trim() ? "" : track?.syncId || "";
 
-        resolveAllLyrics(
+        return streamAllLyrics(
             searchTitle,
             searchArtist,
             searchAlbum,
-            durationSec,
+            durationMs,
             preferredSource,
             trackId,
             spotifySpDcCookie,
-            reloadKey > 0
-        )
-            .then(result => {
-                if (cancelled) return;
-
+            reloadKey > 0,
+            (result, isFinal) => {
                 if (result.synced.length > 0) {
                     setSyncedLines(result.synced);
                     setPlainLyrics(result.plain);
                     setIsEstimatedSync(false);
+                    setLoading(false);
                 } else if (result.plain && autoEstimatePlainSync && durationMs > 0 && !customQuery.trim()) {
                     setSyncedLines(estimateSyncedFromPlain(result.plain, durationMs));
                     setPlainLyrics(result.plain);
                     setIsEstimatedSync(true);
-                } else {
+                    setLoading(false);
+                } else if (result.plain) {
                     setSyncedLines([]);
                     setPlainLyrics(result.plain);
                     setIsEstimatedSync(false);
+                    setLoading(false);
+                } else if (isFinal) {
+                    setLoading(false);
                 }
 
-                setSource(result.source);
-                setLoading(false);
-            })
-            .catch(() => {
-                if (cancelled) return;
-                setSource("Error");
-                setLoading(false);
-            });
-
-        return () => {
-            cancelled = true;
-        };
+                if (result.source && result.source !== "None") {
+                    setSource(result.source);
+                } else if (isFinal) {
+                    setSource(result.source);
+                }
+            }
+        );
     }, [track?.syncId, track?.title, preferredSource, reloadKey, autoEstimatePlainSync, spotifySpDcCookie]);
 
     useEffect(() => {
@@ -829,7 +938,6 @@ function FloatingLyricsDock() {
                                             height: "100%",
                                             width: `${progressPct}%`,
                                             backgroundColor: "#1DB954",
-                                            transition: "width 0.1s linear",
                                         }}
                                     />
                                 </div>
@@ -920,6 +1028,7 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
+                        {/* Word-by-Word Karaoke Viewport */}
                         <div
                             ref={scrollBoxRef}
                             style={{
@@ -936,13 +1045,13 @@ function FloatingLyricsDock() {
                         >
                             {!track && !customQuery.trim() && (
                                 <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
-                                    Play a track on Spotify to start live synced lyrics.
+                                    Play a track on Spotify to start live word-by-word lyrics.
                                 </div>
                             )}
 
                             {loading && (
                                 <div style={{ color: "rgba(255,255,255,0.7)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
-                                    Syncing lyrics...
+                                    Racing 13 lyric sources...
                                 </div>
                             )}
 
@@ -962,23 +1071,45 @@ function FloatingLyricsDock() {
                                                 style={{
                                                     fontSize: isCurrent ? "19px" : isNext ? "15.5px" : "14.5px",
                                                     fontWeight: isCurrent ? 800 : 600,
-                                                    color: isCurrent
-                                                        ? "#ffffff"
-                                                        : isPast
-                                                          ? "rgba(255, 255, 255, 0.3)"
-                                                          : isNext
-                                                            ? "rgba(255, 255, 255, 0.72)"
-                                                            : "rgba(255, 255, 255, 0.48)",
+                                                    color: isPast
+                                                        ? "rgba(255, 255, 255, 0.28)"
+                                                        : isNext
+                                                          ? "rgba(255, 255, 255, 0.65)"
+                                                          : "rgba(255, 255, 255, 0.42)",
                                                     transform: isCurrent ? "translateX(4px)" : "translateX(0)",
-                                                    textShadow: isCurrent ? "0 2px 16px rgba(255, 255, 255, 0.35)" : "none",
-                                                    transition: "all 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
-                                                    lineHeight: 1.38,
+                                                    transition: "transform 0.2s ease, font-size 0.18s ease",
+                                                    lineHeight: 1.4,
                                                     cursor: "pointer",
                                                     borderLeft: isCurrent ? "3px solid #1DB954" : "3px solid transparent",
                                                     paddingLeft: "10px",
                                                 }}
                                             >
-                                                {line.text}
+                                                {isCurrent && line.words.length > 0 ? (
+                                                    <span>
+                                                        {line.words.map((wt, wIdx) => {
+                                                            const sung = elapsedMs >= wt.time;
+                                                            const singingNow = elapsedMs >= wt.time && elapsedMs < wt.endTime;
+                                                            return (
+                                                                <span
+                                                                    key={wIdx}
+                                                                    style={{
+                                                                        color: sung ? "#ffffff" : "rgba(255, 255, 255, 0.36)",
+                                                                        textShadow: singingNow
+                                                                            ? "0 0 14px rgba(29, 185, 84, 0.85)"
+                                                                            : sung
+                                                                              ? "0 1px 8px rgba(255, 255, 255, 0.25)"
+                                                                              : "none",
+                                                                        transition: "color 0.08s linear, text-shadow 0.08s linear",
+                                                                    }}
+                                                                >
+                                                                    {wt.word}{" "}
+                                                                </span>
+                                                            );
+                                                        })}
+                                                    </span>
+                                                ) : (
+                                                    line.text
+                                                )}
                                             </div>
                                         );
                                     })}
@@ -1021,12 +1152,12 @@ function FloatingLyricsDock() {
                                 color: "rgba(255, 255, 255, 0.55)",
                             }}
                         >
-                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
                                 {syncedLines.length > 0 && (
                                     <>
                                         <button
-                                            onClick={() => setLocalOffsetMs(o => o - 500)}
-                                            title="Delay lyrics by 0.5s"
+                                            onClick={() => setLocalOffsetMs(o => o - 250)}
+                                            title="Delay lyrics by 0.25s"
                                             style={{
                                                 background: "rgba(255,255,255,0.1)",
                                                 border: "none",
@@ -1037,11 +1168,11 @@ function FloatingLyricsDock() {
                                                 cursor: "pointer",
                                             }}
                                         >
-                                            -0.5s
+                                            -0.25s
                                         </button>
                                         <button
-                                            onClick={() => setLocalOffsetMs(o => o + 500)}
-                                            title="Advance lyrics by 0.5s"
+                                            onClick={() => setLocalOffsetMs(o => o + 250)}
+                                            title="Advance lyrics by 0.25s"
                                             style={{
                                                 background: "rgba(255,255,255,0.1)",
                                                 border: "none",
@@ -1052,11 +1183,11 @@ function FloatingLyricsDock() {
                                                 cursor: "pointer",
                                             }}
                                         >
-                                            +0.5s
+                                            +0.25s
                                         </button>
                                         {localOffsetMs !== 0 && (
                                             <span style={{ color: "#1DB954", fontWeight: 600 }}>
-                                                {localOffsetMs > 0 ? `+${(localOffsetMs / 1000).toFixed(1)}s` : `${(localOffsetMs / 1000).toFixed(1)}s`}
+                                                {localOffsetMs > 0 ? `+${(localOffsetMs / 1000).toFixed(2)}s` : `${(localOffsetMs / 1000).toFixed(2)}s`}
                                             </span>
                                         )}
                                     </>
@@ -1082,7 +1213,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Spotify-style floating live karaoke lyrics with official Spotify lyrics support + 12 fallback sources.",
+    description: "Instant word-by-word Spotify karaoke lyrics with parallel 13-site racing.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
