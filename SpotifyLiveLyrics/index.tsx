@@ -92,7 +92,7 @@ function buildUrl(origin: string, pathParts: string[], query?: Record<string, st
     return u.toString();
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 1800): Promise<Response | null> {
+async function fetchWithTimeout(url: string, timeoutMs = 2500): Promise<Response | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -341,7 +341,7 @@ async function fetchDirectLrclib(
             duration: String(durationSec),
         });
         tasks.push(
-            fetchWithTimeout(exactUrl, 1600)
+            fetchWithTimeout(exactUrl, 2200)
                 .then(r => (r && r.ok ? r.json() : null))
                 .then(data => {
                     if (data?.syncedLyrics) {
@@ -351,7 +351,7 @@ async function fetchDirectLrclib(
                                 synced: parsed,
                                 plain: data.plainLyrics || null,
                                 source: "LRCLIB (Synced)",
-                                quality: parsed.some(l => l.hasNativeWordSync) ? 3 : 2,
+                                quality: parsed.some(l => l.hasNativeWordSync) ? 4 : 3,
                             };
                         }
                     }
@@ -366,7 +366,7 @@ async function fetchDirectLrclib(
         q: `${title} ${artist}`.trim(),
     });
     tasks.push(
-        fetchWithTimeout(searchUrl, 1800)
+        fetchWithTimeout(searchUrl, 2500)
             .then(r => (r && r.ok ? r.json() : null))
             .then(list => {
                 if (!Array.isArray(list) || list.length === 0) return null;
@@ -391,7 +391,7 @@ async function fetchDirectLrclib(
                             synced: parsed,
                             plain: best.plainLyrics || null,
                             source: artist ? "LRCLIB (Synced)" : "LRCLIB (Title Match)",
-                            quality: parsed.some(l => l.hasNativeWordSync) ? 3 : 2,
+                            quality: parsed.some(l => l.hasNativeWordSync) ? 4 : artist ? 3 : 2,
                         };
                     }
                 }
@@ -428,7 +428,7 @@ async function fetchDirectLrclib(
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
     const parts = artist ? ["api", title, artist] : ["api", title];
-    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 1600);
+    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2000);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -446,7 +446,7 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
 
 async function fetchDirectLyricsOvh(title: string, artist: string): Promise<LyricsResult | null> {
     if (!artist) return null;
-    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 1600);
+    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2000);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -494,7 +494,7 @@ function streamAllLyrics(
                     .then(r => {
                         if (!r?.syncedLrc && !r?.plain) return null;
                         const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
-                        return { synced: parsed, plain: r.plain, source: r.source, quality: parsed.length > 0 ? 4 : 1 };
+                        return { synced: parsed, plain: r.plain, source: r.source, quality: parsed.length > 0 ? 5 : 1 };
                     })
                     .catch(() => null)
             );
@@ -511,7 +511,7 @@ function streamAllLyrics(
                     .then(r => {
                         if (!r?.syncedLrc && !r?.plain) return null;
                         const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
-                        const q = parsed.some(l => l.hasNativeWordSync) ? 3 : parsed.length > 0 ? 2 : 1;
+                        const q = parsed.some(l => l.hasNativeWordSync) ? 4 : parsed.length > 0 ? 3 : 1;
                         return { synced: parsed, plain: r.plain, source: r.source, quality: q };
                     })
                     .catch(() => null)
@@ -523,7 +523,7 @@ function streamAllLyrics(
                 .then(r => {
                     if (!r?.syncedLrc && !r?.plain) return null;
                     const parsed = r.syncedLrc ? parseLRC(r.syncedLrc, durationMs) : [];
-                    const q = parsed.some(l => l.hasNativeWordSync) ? 3 : parsed.length > 0 ? 2 : 1;
+                    const q = parsed.some(l => l.hasNativeWordSync) ? 4 : parsed.length > 0 ? 3 : 1;
                     return { synced: parsed, plain: r.plain, source: r.source, quality: q };
                 })
                 .catch(() => null)
@@ -548,9 +548,10 @@ function streamAllLyrics(
             if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 15))) {
                 if (!bestSoFar || res.quality > bestSoFar.quality) {
                     bestSoFar = res;
+                    // Immediately emit real synced results (quality >= 2), but wait for all racers before falling back to unsynced/auto-sync (quality 1)
                     if (bestSoFar.quality >= 2 || pending === 0) {
                         lyricsCache.set(cacheKey, bestSoFar);
-                        onUpdate(bestSoFar, pending === 0 || bestSoFar.quality >= 3);
+                        onUpdate(bestSoFar, pending === 0 || bestSoFar.quality >= 4);
                     }
                 }
             }
