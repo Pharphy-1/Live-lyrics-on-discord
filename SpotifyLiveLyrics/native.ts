@@ -131,7 +131,6 @@ function msToLrcTag(ms: number): string {
     return `[${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}]`;
 }
 
-// 0. Spotify Official Color-Lyrics API (via sp_dc cookie)
 async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
     const cleanCookie = spDc.trim().replace(/^sp_dc=/i, "");
     if (!cleanCookie) return null;
@@ -239,7 +238,11 @@ async function fromNetease(title: string, artist: string): Promise<NativeLyricsR
 
     const lrc = JSON.parse(rawLyric)?.lrc?.lyric;
     if (!lrc) return null;
-    return { syncedLrc: lrc, plain: lrc.replace(/\[[^\]]+\]/g, "").trim(), source: "NetEase Music (Synced)" };
+    return {
+        syncedLrc: lrc,
+        plain: lrc.replace(/\[[^\]]+\]/g, "").trim(),
+        source: artist ? "NetEase Music (Synced)" : "NetEase (Title Match)",
+    };
 }
 
 async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -265,7 +268,11 @@ async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsR
 
     const lrc = JSON.parse(rawLyric)?.lyric;
     if (!lrc) return null;
-    return { syncedLrc: lrc, plain: lrc.replace(/\[[^\]]+\]/g, "").trim(), source: "QQ Music (Synced)" };
+    return {
+        syncedLrc: lrc,
+        plain: lrc.replace(/\[[^\]]+\]/g, "").trim(),
+        source: artist ? "QQ Music (Synced)" : "QQ Music (Title Match)",
+    };
 }
 
 async function fromKugou(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -294,7 +301,11 @@ async function fromKugou(title: string, artist: string): Promise<NativeLyricsRes
     if (!content) return null;
 
     const decoded = Buffer.from(content, "base64").toString("utf-8");
-    return { syncedLrc: decoded, plain: decoded.replace(/\[[^\]]+\]/g, "").trim(), source: "Kugou (Synced)" };
+    return {
+        syncedLrc: decoded,
+        plain: decoded.replace(/\[[^\]]+\]/g, "").trim(),
+        source: artist ? "Kugou (Synced)" : "Kugou (Title Match)",
+    };
 }
 
 async function fromGenius(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -329,7 +340,7 @@ async function fromGenius(title: string, artist: string): Promise<NativeLyricsRe
     }
 
     const text = cleanGeniusText(blocks.join("\n\n"));
-    return text ? { syncedLrc: null, plain: text, source: "Genius.com" } : null;
+    return text ? { syncedLrc: null, plain: text, source: artist ? "Genius.com" : "Genius (Title Match)" } : null;
 }
 
 async function fromMusixmatch(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -348,18 +359,29 @@ async function fromMusixmatch(title: string, artist: string): Promise<NativeLyri
         try {
             const json = JSON.parse(nextDataMatch[1]);
             const body = json?.props?.pageProps?.data?.trackInfo?.data?.lyrics?.body;
-            if (body) return { syncedLrc: null, plain: body.trim(), source: "Musixmatch" };
+            if (body) {
+                return {
+                    syncedLrc: null,
+                    plain: body.trim(),
+                    source: artist ? "Musixmatch" : "Musixmatch (Title Match)",
+                };
+            }
         } catch {}
     }
 
     const spanMatches = [...pageHtml.matchAll(/<span class="lyrics__content__ok">([\s\S]*?)<\/span>/gi)];
     if (spanMatches.length > 0) {
-        return { syncedLrc: null, plain: spanMatches.map(m => decodeHtml(m[1])).join("\n"), source: "Musixmatch" };
+        return {
+            syncedLrc: null,
+            plain: spanMatches.map(m => decodeHtml(m[1])).join("\n"),
+            source: artist ? "Musixmatch" : "Musixmatch (Title Match)",
+        };
     }
     return null;
 }
 
 async function fromAZLyrics(title: string, artist: string): Promise<NativeLyricsResult | null> {
+    if (!artist) return null;
     const artistSlug = slugifyAZ(artist.replace(/^the\s+/i, ""));
     const titleSlug = slugifyAZ(title);
     if (!artistSlug || !titleSlug) return null;
@@ -409,10 +431,11 @@ async function fromLyricsFreak(title: string, artist: string): Promise<NativeLyr
 
     const inner = extractBalancedDiv(pageHtml, divMatch.index);
     const text = decodeHtml(inner);
-    return text.length > 40 ? { syncedLrc: null, plain: text, source: "LyricsFreak" } : null;
+    return text.length > 40 ? { syncedLrc: null, plain: text, source: artist ? "LyricsFreak" : "LyricsFreak (Title Match)" } : null;
 }
 
 async function fromSongLyrics(title: string, artist: string): Promise<NativeLyricsResult | null> {
+    if (!artist) return null;
     const artistSlug = slugifyDash(artist);
     const titleSlug = slugifyDash(title);
     if (!artistSlug || !titleSlug) return null;
@@ -458,7 +481,6 @@ export async function searchNativeLyrics(
         }
     }
 
-    // Check Official Spotify first if sp_dc cookie is configured
     if (spotifyTrackId && spotifySpDc) {
         const spHit = await fromSpotify(spotifyTrackId, spotifySpDc);
         if (spHit) return spHit;
