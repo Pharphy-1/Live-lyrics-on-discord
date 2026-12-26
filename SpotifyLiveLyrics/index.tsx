@@ -173,12 +173,22 @@ function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
 
     rawEntries.sort((a, b) => a.time - b.time);
 
+    // Deduplicate bilingual translation lines sharing the exact same timestamp
+    const dedupedEntries: { time: number; rawBody: string }[] = [];
+    for (const entry of rawEntries) {
+        const prev = dedupedEntries[dedupedEntries.length - 1];
+        if (prev && Math.abs(prev.time - entry.time) <= 50) {
+            continue;
+        }
+        dedupedEntries.push(entry);
+    }
+
     const wordTagRegex = /<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)/g;
 
-    return rawEntries.map((entry, idx) => {
+    return dedupedEntries.map((entry, idx) => {
         const nextTime =
-            idx + 1 < rawEntries.length
-                ? rawEntries[idx + 1].time
+            idx + 1 < dedupedEntries.length
+                ? dedupedEntries[idx + 1].time
                 : trackDurationMs > entry.time
                   ? trackDurationMs
                   : entry.time + 3500;
@@ -589,7 +599,7 @@ function FloatingLyricsDock() {
         };
 
         pollOs();
-        const timer = setInterval(pollOs, 300);
+        const timer = setInterval(pollOs, 150);
         return () => {
             active = false;
             clearInterval(timer);
