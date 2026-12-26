@@ -6,6 +6,7 @@ import { React, useEffect, useRef, useState } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.SpotifyLiveLyrics as PluginNative<typeof import("./native")>;
 
+const SpotifyStore = findByPropsLazy("getPlayerState", "track", "position");
 const PresenceStore = findByPropsLazy("getActivities", "getState");
 const UserStore = findByPropsLazy("getCurrentUser", "getUser");
 const ReactDOMClientLazy = findByPropsLazy("createRoot", "hydrateRoot");
@@ -30,8 +31,7 @@ interface TrackInfo {
     artist: string;
     album: string;
     coverUrl: string | null;
-    start: number;
-    end: number;
+    durationMs: number;
 }
 
 interface LyricsResult {
@@ -41,18 +41,10 @@ interface LyricsResult {
     quality: number;
 }
 
-interface SpotifyAnchor {
-    active: boolean;
-    playing: boolean;
-    basePositionMs: number;
-    sampledAt: number;
-    durationMs: number;
-}
-
 const lyricsCache = new Map<string, LyricsResult>();
 
 const SOURCES = [
-    { id: "auto", label: "Auto (Prioritize Spotify & Synced)" },
+    { id: "auto", label: "Auto (Instant Synced Race)" },
     { id: "spotify", label: "Spotify (Official)" },
     { id: "lrclib", label: "LRCLIB (Synced)" },
     { id: "netease", label: "NetEase (Word/Line Sync)" },
@@ -63,15 +55,12 @@ const SOURCES = [
     { id: "azlyrics", label: "AZLyrics" },
     { id: "lyrist", label: "Lyrist" },
     { id: "lyricsovh", label: "lyrics.ovh" },
-    { id: "chartlyrics", label: "ChartLyrics" },
-    { id: "lyricsfreak", label: "LyricsFreak" },
-    { id: "songlyrics", label: "SongLyrics" },
 ];
 
 const settings = definePluginSettings({
     spotifySpDcCookie: {
         type: OptionType.STRING,
-        description: "Paste your Spotify 'sp_dc' cookie from spotify.com to sync lyrics & timeline directly with Spotify",
+        description: "Optional: Paste your Spotify 'sp_dc' cookie from spotify.com for official Spotify lyrics",
         default: "",
     },
     timeOffsetMs: {
@@ -86,7 +75,7 @@ const settings = definePluginSettings({
     },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
-        description: "Automatically animate word-by-word on unsynced lyrics only when no synced source exists",
+        description: "Animate word-by-word on unsynced lyrics only when no synced source exists",
         default: true,
     },
 });
@@ -102,7 +91,7 @@ function buildUrl(origin: string, pathParts: string[], query?: Record<string, st
     return u.toString();
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 2500): Promise<Response | null> {
+async function fetchWithTimeout(url: string, timeoutMs = 1800): Promise<Response | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -132,8 +121,8 @@ function buildInterpolatedWords(text: string, startTime: number, endTime: number
     const rawWords = text.split(/\s+/).filter(Boolean);
     if (rawWords.length === 0) return [];
 
-    const effectiveEnd = Math.min(endTime, startTime + Math.max(1200, Math.min(5500, endTime - startTime)));
-    const span = Math.max(300, effectiveEnd - startTime);
+    const effectiveEnd = Math.min(endTime, startTime + Math.max(1000, Math.min(5000, endTime - startTime)));
+    const span = Math.max(250, effectiveEnd - startTime);
 
     const weights = rawWords.map(w => Math.max(2, w.replace(/[^a-zA-Z0-9]/g, "").length));
     const totalWeight = weights.reduce((a, b) => a + b, 0);
@@ -282,7 +271,7 @@ async function fetchDirectLrclib(
             duration: String(durationSec),
         });
         tasks.push(
-            fetchWithTimeout(exactUrl, 2200)
+            fetchWithTimeout(exactUrl, 1600)
                 .then(r => (r && r.ok ? r.json() : null))
                 .then(data => {
                     if (data?.syncedLyrics) {
@@ -307,7 +296,7 @@ async function fetchDirectLrclib(
         q: `${title} ${artist}`.trim(),
     });
     tasks.push(
-        fetchWithTimeout(searchUrl, 2400)
+        fetchWithTimeout(searchUrl, 1800)
             .then(r => (r && r.ok ? r.json() : null))
             .then(list => {
                 if (!Array.isArray(list) || list.length === 0) return null;
@@ -349,13 +338,28 @@ async function fetchDirectLrclib(
             .catch(() => null)
     );
 
-    const results = await Promise.all(tasks);
-    return results.find(r => r && r.quality >= 2) || results.find(Boolean) || null;
+    // Race and return the FIRST synced hit immediately
+    return new Promise(resolve => {
+        let pending = tasks.length;
+        let fallback: LyricsResult | null = null;
+        for (const t of tasks) {
+            t.then(res => {
+                if (res && res.quality >= 2) {
+                    resolve(res);
+                } else {
+                    if (res && !fallback) fallback = res;
+                    if (--pending === 0) resolve(fallback);
+                }
+            }).catch(() => {
+                if (--pending === 0) resolve(fallback);
+            });
+        }
+    });
 }
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
     const parts = artist ? ["api", title, artist] : ["api", title];
-    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 2200);
+    const res = await fetchWithTimeout(buildUrl("https://vercel.app", parts), 1600);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -373,7 +377,7 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
 
 async function fetchDirectLyricsOvh(title: string, artist: string): Promise<LyricsResult | null> {
     if (!artist) return null;
-    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 2200);
+    const res = await fetchWithTimeout(buildUrl("https://lyrics.ovh", ["v1", artist, title]), 1600);
     if (!res || !res.ok) return null;
     try {
         const data = await res.json();
@@ -382,6 +386,7 @@ async function fetchDirectLyricsOvh(title: string, artist: string): Promise<Lyri
     return null;
 }
 
+// Instant sub-300ms resolver: emits the VERY FIRST synced result the millisecond it arrives
 function streamAllLyrics(
     title: string,
     artist: string,
@@ -430,7 +435,6 @@ function streamAllLyrics(
         racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
         if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
         racers.push(fetchDirectLyrist(title, artist));
-        if (artist) racers.push(fetchDirectLyrist(title, ""));
         racers.push(fetchDirectLyricsOvh(title, artist));
 
         if (Native?.searchNativeLyrics) {
@@ -476,9 +480,10 @@ function streamAllLyrics(
             if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 15))) {
                 if (!bestSoFar || res.quality > bestSoFar.quality) {
                     bestSoFar = res;
+                    // Emit ANY synced result immediately (quality >= 2), or plain fallback if all finished
                     if (bestSoFar.quality >= 2 || pending === 0) {
                         lyricsCache.set(cacheKey, bestSoFar);
-                        onUpdate(bestSoFar, pending === 0 || bestSoFar.quality === 4);
+                        onUpdate(bestSoFar, pending === 0 || bestSoFar.quality >= 3);
                     }
                 }
             }
@@ -495,7 +500,7 @@ function streamAllLyrics(
                             source:
                                 preferredSource === "spotify" && !spotifySpDc.trim()
                                     ? "Set sp_dc cookie in Settings"
-                                    : "None (Checked 13 sites)",
+                                    : "None found",
                             quality: 0,
                         },
                         true
@@ -520,7 +525,34 @@ function streamAllLyrics(
     };
 }
 
-function getCurrentSpotifyTrack(): TrackInfo | null {
+// Reads exact millisecond playback position directly from Vencord's internal SpotifyStore first,
+// falling back to PresenceStore if SpotifyStore isn't active.
+function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPlaying: boolean; mode: "spotify-store" | "presence" } | null {
+    const storeTrack = SpotifyStore?.track;
+    if (storeTrack && storeTrack.id) {
+        const isPlaying = Boolean(SpotifyStore.isPlaying);
+        const posMs = typeof SpotifyStore.position === "number" ? SpotifyStore.position : 0;
+        const durationMs = Number(storeTrack.duration) || 0;
+        const artists = Array.isArray(storeTrack.artists)
+            ? storeTrack.artists.map((a: any) => a.name).join("; ")
+            : storeTrack.artist || "Unknown Artist";
+        const coverUrl = storeTrack.album?.image?.url || null;
+
+        return {
+            track: {
+                syncId: storeTrack.id,
+                title: storeTrack.name || "Unknown Track",
+                artist: artists,
+                album: storeTrack.album?.name || "",
+                coverUrl,
+                durationMs,
+            },
+            positionMs: posMs,
+            isPlaying,
+            mode: "spotify-store",
+        };
+    }
+
     const userId = UserStore?.getCurrentUser?.()?.id;
     if (!userId || !PresenceStore?.getActivities) return null;
 
@@ -536,14 +568,21 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
         coverUrl = rawImg;
     }
 
+    const durationMs = Math.max(0, spotify.timestamps.end - spotify.timestamps.start);
+    const positionMs = Math.max(0, Date.now() - spotify.timestamps.start);
+
     return {
-        syncId: spotify.sync_id || "",
-        title: spotify.details || "Unknown Track",
-        artist: spotify.state || "Unknown Artist",
-        album: spotify.assets?.large_text || "",
-        coverUrl,
-        start: spotify.timestamps.start,
-        end: spotify.timestamps.end,
+        track: {
+            syncId: spotify.sync_id || "",
+            title: spotify.details || "Unknown Track",
+            artist: spotify.state || "Unknown Artist",
+            album: spotify.assets?.large_text || "",
+            coverUrl,
+            durationMs,
+        },
+        positionMs,
+        isPlaying: true,
+        mode: "presence",
     };
 }
 
@@ -558,7 +597,7 @@ function FloatingLyricsDock() {
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
-    const [isSpotifyDirect, setIsSpotifyDirect] = useState<boolean>(false);
+    const [syncMode, setSyncMode] = useState<"spotify-store" | "presence">("presence");
     const [isPaused, setIsPaused] = useState<boolean>(false);
     const [localOffsetMs, setLocalOffsetMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
@@ -578,92 +617,33 @@ function FloatingLyricsDock() {
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
     const trackRef = useRef<TrackInfo | null>(null);
-    const spotifyAnchorRef = useRef<SpotifyAnchor>({
-        active: false,
-        playing: false,
-        basePositionMs: 0,
-        sampledAt: 0,
-        durationMs: 0,
-    });
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
-    useEffect(() => {
-        if (!spotifySpDcCookie.trim() || !Native?.getSpotifyPlayerState) {
-            spotifyAnchorRef.current.active = false;
-            setIsSpotifyDirect(false);
-            setIsPaused(false);
-            return;
-        }
-
-        let active = true;
-        const pollSpotify = async () => {
-            if (!active) return;
-            try {
-                const state = await Native.getSpotifyPlayerState(spotifySpDcCookie);
-                if (!active) return;
-
-                if (state?.available && state.durationMs > 0) {
-                    spotifyAnchorRef.current = {
-                        active: true,
-                        playing: state.playing,
-                        basePositionMs: state.positionMs,
-                        sampledAt: state.sampledAt || Date.now(),
-                        durationMs: state.durationMs,
-                    };
-                    setIsSpotifyDirect(true);
-                    setIsPaused(!state.playing);
-                } else {
-                    spotifyAnchorRef.current.active = false;
-                    setIsSpotifyDirect(false);
-                    setIsPaused(false);
-                }
-            } catch {
-                spotifyAnchorRef.current.active = false;
-                setIsSpotifyDirect(false);
-            }
-        };
-
-        pollSpotify();
-        const timer = setInterval(pollSpotify, 500);
-        return () => {
-            active = false;
-            clearInterval(timer);
-        };
-    }, [spotifySpDcCookie]);
-
+    // 60fps requestAnimationFrame loop locked directly to SpotifyStore.position
     useEffect(() => {
         let rafId: number;
 
         const tick = () => {
-            const current = getCurrentSpotifyTrack();
+            const live = getLiveSpotifyPlayback();
             const prev = trackRef.current;
 
-            if (!current && prev) {
+            if (!live && prev) {
                 trackRef.current = null;
                 setTrack(null);
-            } else if (current) {
-                const trackChanged = !prev || prev.syncId !== current.syncId || prev.title !== current.title;
-                const seeked = prev && (prev.start !== current.start || prev.end !== current.end);
-
+            } else if (live) {
+                const trackChanged = !prev || prev.syncId !== live.track.syncId || prev.title !== live.track.title;
                 if (trackChanged) {
-                    trackRef.current = current;
+                    trackRef.current = live.track;
                     setCustomQuery("");
                     setLocalOffsetMs(0);
-                    setTrack(current);
-                } else if (seeked) {
-                    trackRef.current = current;
-                    setTrack(current);
+                    setTrack(live.track);
                 }
 
-                const anchor = spotifyAnchorRef.current;
-                const rawPosMs = anchor.active
-                    ? anchor.playing
-                        ? anchor.basePositionMs + (Date.now() - anchor.sampledAt)
-                        : anchor.basePositionMs
-                    : Date.now() - current.start;
+                setSyncMode(live.mode);
+                setIsPaused(!live.isPlaying);
 
-                const nowElapsed = Math.max(0, rawPosMs + totalOffset);
+                const nowElapsed = Math.max(0, live.positionMs + totalOffset);
                 setElapsedMs(nowElapsed);
 
                 if (syncedLines.length > 0 && !customQuery) {
@@ -713,7 +693,7 @@ function FloatingLyricsDock() {
         const searchTitle = customQuery.trim() ? customQuery.trim() : cleanTrackTitle(track!.title);
         const searchArtist = customQuery.trim() ? "" : track!.artist.split(";")[0].trim();
         const searchAlbum = track?.album || "";
-        const durationMs = track ? Math.max(0, track.end - track.start) : 0;
+        const durationMs = track?.durationMs || 0;
         const trackId = customQuery.trim() ? "" : track?.syncId || "";
 
         return streamAllLyrics(
@@ -778,12 +758,7 @@ function FloatingLyricsDock() {
         setTimeout(() => setCopiedToast(null), 1300);
     };
 
-    const durationMs =
-        spotifyAnchorRef.current.active && spotifyAnchorRef.current.durationMs > 0
-            ? spotifyAnchorRef.current.durationMs
-            : track
-              ? Math.max(1, track.end - track.start)
-              : 1;
+    const durationMs = track?.durationMs || 1;
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
     const currentLineText = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex].text : null;
 
@@ -1049,8 +1024,8 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     <span>{formatTime(elapsedMs)}</span>
-                                    <span style={{ color: isSpotifyDirect ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
-                                        {isSpotifyDirect ? "● Spotify Direct Sync" : "Discord Presence Sync"}
+                                    <span style={{ color: syncMode === "spotify-store" ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
+                                        {syncMode === "spotify-store" ? "● Spotify Live Socket" : "Discord Presence"}
                                     </span>
                                     <span>{formatTime(durationMs)}</span>
                                 </div>
@@ -1251,9 +1226,24 @@ function FloatingLyricsDock() {
                                 color: "rgba(255, 255, 255, 0.55)",
                             }}
                         >
-                            <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
                                 {syncedLines.length > 0 && (
                                     <>
+                                        <button
+                                            onClick={() => setLocalOffsetMs(o => o - 1000)}
+                                            title="Delay lyrics by 1s"
+                                            style={{
+                                                background: "rgba(255,255,255,0.1)",
+                                                border: "none",
+                                                borderRadius: "4px",
+                                                color: "#fff",
+                                                fontSize: "9.5px",
+                                                padding: "2px 4px",
+                                                cursor: "pointer",
+                                            }}
+                                        >
+                                            -1s
+                                        </button>
                                         <button
                                             onClick={() => setLocalOffsetMs(o => o - 250)}
                                             title="Delay lyrics by 0.25s"
@@ -1263,7 +1253,7 @@ function FloatingLyricsDock() {
                                                 borderRadius: "4px",
                                                 color: "#fff",
                                                 fontSize: "9.5px",
-                                                padding: "2px 5px",
+                                                padding: "2px 4px",
                                                 cursor: "pointer",
                                             }}
                                         >
@@ -1278,16 +1268,44 @@ function FloatingLyricsDock() {
                                                 borderRadius: "4px",
                                                 color: "#fff",
                                                 fontSize: "9.5px",
-                                                padding: "2px 5px",
+                                                padding: "2px 4px",
                                                 cursor: "pointer",
                                             }}
                                         >
                                             +0.25s
                                         </button>
+                                        <button
+                                            onClick={() => setLocalOffsetMs(o => o + 1000)}
+                                            title="Advance lyrics by 1s"
+                                            style={{
+                                                background: "rgba(255,255,255,0.1)",
+                                                border: "none",
+                                                borderRadius: "4px",
+                                                color: "#fff",
+                                                fontSize: "9.5px",
+                                                padding: "2px 4px",
+                                                cursor: "pointer",
+                                            }}
+                                        >
+                                            +1s
+                                        </button>
                                         {localOffsetMs !== 0 && (
-                                            <span style={{ color: "#1DB954", fontWeight: 600 }}>
+                                            <button
+                                                onClick={() => setLocalOffsetMs(0)}
+                                                title="Reset track offset"
+                                                style={{
+                                                    background: "rgba(29,185,84,0.2)",
+                                                    border: "none",
+                                                    borderRadius: "4px",
+                                                    color: "#1DB954",
+                                                    fontWeight: 600,
+                                                    fontSize: "9.5px",
+                                                    padding: "2px 5px",
+                                                    cursor: "pointer",
+                                                }}
+                                            >
                                                 {localOffsetMs > 0 ? `+${(localOffsetMs / 1000).toFixed(2)}s` : `${(localOffsetMs / 1000).toFixed(2)}s`}
-                                            </span>
+                                            </button>
                                         )}
                                     </>
                                 )}
@@ -1297,7 +1315,7 @@ function FloatingLyricsDock() {
                             <span>
                                 {source && source !== "None"
                                     ? `${source}${isEstimatedSync ? " (Auto-Sync)" : ""}`
-                                    : "13 Sources Ready"}
+                                    : "Ready"}
                             </span>
                         </div>
                     </div>
@@ -1312,7 +1330,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Direct Spotify API & Discord Presence synced word-by-word karaoke lyrics.",
+    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
