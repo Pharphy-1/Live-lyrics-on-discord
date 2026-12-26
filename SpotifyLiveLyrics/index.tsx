@@ -24,17 +24,23 @@ interface TrackInfo {
     end: number;
 }
 
+interface LyricsResult {
+    synced: LyricLine[];
+    plain: string | null;
+    source: string;
+}
+
 const SOURCES = [
     { id: "auto", label: "Auto (All 12)" },
     { id: "lrclib", label: "1. LRCLIB (Synced)" },
-    { id: "netease", label: "2. NetEase (Synced)" },
-    { id: "qqmusic", label: "3. QQ Music (Synced)" },
-    { id: "kugou", label: "4. Kugou (Synced)" },
-    { id: "genius", label: "5. Genius.com" },
-    { id: "musixmatch", label: "6. Musixmatch" },
-    { id: "azlyrics", label: "7. AZLyrics" },
-    { id: "lyricsovh", label: "8. lyrics.ovh" },
-    { id: "lyrist", label: "9. Lyrist" },
+    { id: "lyrist", label: "2. Lyrist" },
+    { id: "lyricsovh", label: "3. lyrics.ovh" },
+    { id: "netease", label: "4. NetEase (Synced)" },
+    { id: "qqmusic", label: "5. QQ Music (Synced)" },
+    { id: "kugou", label: "6. Kugou (Synced)" },
+    { id: "genius", label: "7. Genius.com" },
+    { id: "musixmatch", label: "8. Musixmatch" },
+    { id: "azlyrics", label: "9. AZLyrics" },
     { id: "chartlyrics", label: "10. ChartLyrics" },
     { id: "lyricsfreak", label: "11. LyricsFreak" },
     { id: "songlyrics", label: "12. SongLyrics" },
@@ -52,6 +58,17 @@ const settings = definePluginSettings({
         default: 150,
     },
 });
+
+function buildFrontendUrl(host: string, pathParts: string[], query?: Record<string, string>): string {
+    const u = new URL(`https://${host}`);
+    u.pathname = "/" + pathParts.map(p => p.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
+    if (query) {
+        for (const [k, v] of Object.entries(query)) {
+            u.searchParams.set(k, v);
+        }
+    }
+    return u.toString();
+}
 
 function cleanTrackTitle(title: string): string {
     return title
@@ -82,6 +99,125 @@ function parseLRC(lrc: string): LyricLine[] {
         }
     }
     return lines.sort((a, b) => a.time - b.time);
+}
+
+// Direct CORS-safe Browser Sources (No Electron IPC needed)
+async function fetchDirectLrclib(title: string, artist: string, album: string, durationSec: number): Promise<LyricsResult | null> {
+    try {
+        if (artist && durationSec > 0) {
+            const exactUrl = buildFrontendUrl("lrclib.net", ["api", "get"], {
+                track_name: title,
+                artist_name: artist,
+                album_name: album,
+                duration: String(durationSec),
+            });
+            const exactRes = await fetch(exactUrl);
+            if (exactRes.ok) {
+                const data = await exactRes.json();
+                if (data?.syncedLyrics) return { synced: parseLRC(data.syncedLyrics), plain: data.plainLyrics || null, source: "LRCLIB (Synced)" };
+                if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
+            }
+        }
+
+        const searchUrl = buildFrontendUrl("lrclib.net", ["api", "search"], {
+            q: `${title} ${artist}`.trim(),
+        });
+        const searchRes = await fetch(searchUrl);
+        if (searchRes.ok) {
+            const list = await searchRes.json();
+            if (Array.isArray(list) && list.length > 0) {
+                const best = list.find((r: any) => r.syncedLyrics) || list[0];
+                if (best?.syncedLyrics) return { synced: parseLRC(best.syncedLyrics), plain: best.plainLyrics || null, source: "LRCLIB (Synced)" };
+                if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
+            }
+        }
+    } catch {}
+    return null;
+}
+
+async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
+    try {
+        const parts = artist ? ["api", title, artist] : ["api", title];
+        const res = await fetch(buildFrontendUrl("lyrist.vercel.app", parts));
+        if (res.ok) {
+            const data = await res.json();
+            if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "Lyrist" };
+        }
+    } catch {}
+    return null;
+}
+
+async function fetchDirectLyricsOvh(title: string, artist: string): Promise<LyricsResult | null> {
+    if (!artist) return null;
+    try {
+        const res = await fetch(buildFrontendUrl("api.lyrics.ovh", ["v1", artist, title]));
+        if (res.ok) {
+            const data = await res.json();
+            if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh" };
+        }
+    } catch {}
+    return null;
+}
+
+async function resolveAllLyrics(
+    title: string,
+    artist: string,
+    album: string,
+    durationSec: number,
+    preferredSource: string
+): Promise<LyricsResult> {
+    if (preferredSource === "lrclib") {
+        return (await fetchDirectLrclib(title, artist, album, durationSec)) || { synced: [], plain: null, source: "None (LRCLIB)" };
+    }
+    if (preferredSource === "lyrist") {
+        return (await fetchDirectLyrist(title, artist)) || { synced: [], plain: null, source: "None (Lyrist)" };
+    }
+    if (preferredSource === "lyricsovh") {
+        return (await fetchDirectLyricsOvh(title, artist)) || { synced: [], plain: null, source: "None (lyrics.ovh)" };
+    }
+
+    if (preferredSource === "auto") {
+        // 1. Try direct browser APIs first (instant, zero IPC dependency)
+        const lrclib = await fetchDirectLrclib(title, artist, album, durationSec);
+        if (lrclib) return lrclib;
+
+        // 2. Try native Electron scrapers (NetEase, QQ, Kugou, Genius, Musixmatch, AZLyrics, etc.)
+        if (Native?.searchNativeLyrics) {
+            try {
+                const nativeRes = await Native.searchNativeLyrics(title, artist, "auto");
+                if (nativeRes?.syncedLrc || nativeRes?.plain) {
+                    return {
+                        synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                        plain: nativeRes.plain,
+                        source: nativeRes.source,
+                    };
+                }
+            } catch {}
+        }
+
+        // 3. Remaining direct browser APIs
+        const lyrist = await fetchDirectLyrist(title, artist);
+        if (lyrist) return lyrist;
+
+        const ovh = await fetchDirectLyricsOvh(title, artist);
+        if (ovh) return ovh;
+
+        return { synced: [], plain: null, source: "None (Checked 12 sources)" };
+    }
+
+    // Specific native source selected
+    if (Native?.searchNativeLyrics) {
+        try {
+            const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource);
+            return {
+                synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                plain: nativeRes.plain,
+                source: nativeRes.source,
+            };
+        } catch {}
+    }
+
+    return { synced: [], plain: null, source: `Restart Discord to use ${preferredSource}` };
 }
 
 function getCurrentSpotifyTrack(): TrackInfo | null {
@@ -167,10 +303,10 @@ function FloatingLyricsDock() {
         const searchAlbum = track?.album || "";
         const durationSec = track ? Math.round((track.end - track.start) / 1000) : 0;
 
-        Native.searchAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource)
+        resolveAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource)
             .then(result => {
                 if (cancelled) return;
-                setSyncedLines(result.syncedLrc ? parseLRC(result.syncedLrc) : []);
+                setSyncedLines(result.synced);
                 setPlainLyrics(result.plain);
                 setSource(result.source);
                 setLoading(false);
