@@ -12,9 +12,11 @@ export interface SystemPlaybackState {
     playing: boolean;
     positionMs: number;
     durationMs: number;
+    trackId: string;
     title: string;
     artist: string;
     sampledAt: number;
+    mode: "spotify-api" | "windows-os" | "none";
 }
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -25,9 +27,11 @@ let lastSmtcState: SystemPlaybackState = {
     playing: false,
     positionMs: 0,
     durationMs: 0,
+    trackId: "",
     title: "",
     artist: "",
     sampledAt: 0,
+    mode: "none",
 };
 
 let psWorker: ChildProcessWithoutNullStreams | null = null;
@@ -104,12 +108,14 @@ function ensureSmtcWorker() {
                         playing,
                         positionMs: posMs,
                         durationMs: durMs,
+                        trackId: "",
                         title: "",
                         artist: "",
                         sampledAt: Date.now(),
+                        mode: "windows-os",
                     };
                 } else {
-                    lastSmtcState = { ...lastSmtcState, available: false };
+                    lastSmtcState = { ...lastSmtcState, available: false, mode: "none" };
                 }
             }
         });
@@ -120,11 +126,6 @@ function ensureSmtcWorker() {
     } catch {
         psWorker = null;
     }
-}
-
-export function getSystemPlaybackState(_: IpcMainInvokeEvent): Promise<SystemPlaybackState> {
-    ensureSmtcWorker();
-    return Promise.resolve(lastSmtcState);
 }
 
 function makeUrl(host: string, pathParts: string[], query?: Record<string, string>, protocol = "https"): string {
@@ -153,6 +154,81 @@ async function electronGet(url: string, headers: Record<string, string> = {}, ti
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
+    const cleanCookie = spDc.trim().replace(/^sp_dc=/i, "");
+    if (!cleanCookie) return null;
+
+    if (cachedSpotifyToken && cachedSpotifyToken.cookie === cleanCookie && Date.now() < cachedSpotifyToken.expiresAt - 30000) {
+        return cachedSpotifyToken.token;
+    }
+
+    const tokenUrl = makeUrl("spotify.com", ["get_access_token"], {
+        reason: "transport",
+        productType: "web_player",
+    });
+
+    const raw = await electronGet(tokenUrl, {
+        Cookie: `sp_dc=${cleanCookie}`,
+        "App-Platform": "WebPlayer",
+        Accept: "application/json",
+    });
+    if (!raw) return null;
+
+    try {
+        const data = JSON.parse(raw);
+        if (data?.accessToken && !data?.isAnonymous) {
+            cachedSpotifyToken = {
+                token: data.accessToken,
+                expiresAt: data.accessTokenExpirationTimestampMs || Date.now() + 1800000,
+                cookie: cleanCookie,
+            };
+            return data.accessToken;
+        }
+    } catch {}
+    return null;
+}
+
+// Queries Spotify's live player state directly if sp_dc cookie is set; otherwise uses Windows OS SMTC
+export async function getSystemPlaybackState(_: IpcMainInvokeEvent, spDc = ""): Promise<SystemPlaybackState> {
+    if (spDc && spDc.trim()) {
+        const token = await getSpotifyAccessToken(spDc);
+        if (token) {
+            const reqStart = Date.now();
+            const raw = await electronGet(
+                makeUrl("spotify.com", ["v1", "me", "player"]),
+                {
+                    Authorization: `Bearer ${token}`,
+                    Accept: "application/json",
+                },
+                1500
+            );
+            const reqEnd = Date.now();
+            if (raw) {
+                try {
+                    const data = JSON.parse(raw);
+                    if (data?.item && typeof data.progress_ms === "number") {
+                        const rttHalf = Math.round((reqEnd - reqStart) / 2);
+                        return {
+                            available: true,
+                            playing: Boolean(data.is_playing),
+                            positionMs: data.progress_ms + (data.is_playing ? rttHalf : 0),
+                            durationMs: Number(data.item.duration_ms) || 0,
+                            trackId: data.item.id || "",
+                            title: data.item.name || "",
+                            artist: Array.isArray(data.item.artists) ? data.item.artists.map((a: any) => a.name).join(", ") : "",
+                            sampledAt: reqEnd,
+                            mode: "spotify-api",
+                        };
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    ensureSmtcWorker();
+    return lastSmtcState;
 }
 
 function decodeHtml(str: string): string {
@@ -278,40 +354,6 @@ function parseNeteaseYrc(yrc: string): string | null {
         }
     }
     return enhancedLines.length > 0 ? enhancedLines.join("\n") : null;
-}
-
-async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
-    const cleanCookie = spDc.trim().replace(/^sp_dc=/i, "");
-    if (!cleanCookie) return null;
-
-    if (cachedSpotifyToken && cachedSpotifyToken.cookie === cleanCookie && Date.now() < cachedSpotifyToken.expiresAt - 30000) {
-        return cachedSpotifyToken.token;
-    }
-
-    const tokenUrl = makeUrl("spotify.com", ["get_access_token"], {
-        reason: "transport",
-        productType: "web_player",
-    });
-
-    const raw = await electronGet(tokenUrl, {
-        Cookie: `sp_dc=${cleanCookie}`,
-        "App-Platform": "WebPlayer",
-        Accept: "application/json",
-    });
-    if (!raw) return null;
-
-    try {
-        const data = JSON.parse(raw);
-        if (data?.accessToken && !data?.isAnonymous) {
-            cachedSpotifyToken = {
-                token: data.accessToken,
-                expiresAt: data.accessTokenExpirationTimestampMs || Date.now() + 1800000,
-                cookie: cleanCookie,
-            };
-            return data.accessToken;
-        }
-    } catch {}
-    return null;
 }
 
 async function fromSpotify(trackId: string, spDc: string): Promise<NativeLyricsResult | null> {
