@@ -19,7 +19,7 @@ function makeUrl(host: string, pathParts: string[], query?: Record<string, strin
     return u.toString();
 }
 
-async function electronGet(url: string, headers: Record<string, string> = {}, timeoutMs = 6000): Promise<string | null> {
+async function electronGet(url: string, headers: Record<string, string> = {}, timeoutMs = 3500): Promise<string | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -57,6 +57,25 @@ function slugifyAZ(str: string): string {
 
 function slugifyDash(str: string): string {
     return str.toLowerCase().replace(/[^a-z0-9\s-]/g, "").trim().replace(/\s+/g, "-");
+}
+
+function firstValid(promises: Promise<NativeLyricsResult | null>[]): Promise<NativeLyricsResult | null> {
+    return new Promise(resolve => {
+        let pending = promises.length;
+        if (pending === 0) return resolve(null);
+
+        for (const p of promises) {
+            p.then(res => {
+                if (res && (res.syncedLrc || res.plain)) {
+                    resolve(res);
+                } else if (--pending === 0) {
+                    resolve(null);
+                }
+            }).catch(() => {
+                if (--pending === 0) resolve(null);
+            });
+        }
+    });
 }
 
 async function fromNetease(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -287,12 +306,24 @@ export async function searchNativeLyrics(
         }
     }
 
-    for (const key of Object.keys(providers)) {
-        try {
-            const res = await providers[key]();
-            if (res && (res.syncedLrc || res.plain)) return res;
-        } catch {}
-    }
+    // Parallel Tier 1: Race synced databases simultaneously
+    const syncedHit = await firstValid([
+        fromNetease(title, artist),
+        fromQQMusic(title, artist),
+        fromKugou(title, artist),
+    ]);
+    if (syncedHit) return syncedHit;
+
+    // Parallel Tier 2: Race all plain-text scrapers simultaneously
+    const plainHit = await firstValid([
+        fromGenius(title, artist),
+        fromMusixmatch(title, artist),
+        fromAZLyrics(title, artist),
+        fromChartLyrics(title, artist),
+        fromLyricsFreak(title, artist),
+        fromSongLyrics(title, artist),
+    ]);
+    if (plainHit) return plainHit;
 
     return { syncedLrc: null, plain: null, source: "None" };
 }
