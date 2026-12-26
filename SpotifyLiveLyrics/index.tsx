@@ -1,13 +1,14 @@
 import { definePluginSettings } from "@api/Settings";
+import { SpotifyStore } from "@plugins/spotifyControls/SpotifyStore";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { findByPropsLazy } from "@webpack";
+import { findByPropsLazy, findStoreLazy } from "@webpack";
 import * as WebpackCommon from "@webpack/common";
 import { React, useEffect, useRef, useState } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.SpotifyLiveLyrics as PluginNative<typeof import("./native")>;
 
-const PresenceStore = findByPropsLazy("getActivities", "getState");
-const UserStore = findByPropsLazy("getCurrentUser", "getUser");
+const PresenceStore = findStoreLazy("PresenceStore");
+const UserStore = findStoreLazy("UserStore");
 const ReactDOMClientLazy = findByPropsLazy("createRoot", "hydrateRoot");
 
 interface WordToken {
@@ -522,65 +523,72 @@ function streamAllLyrics(
 }
 
 function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPlaying: boolean; mode: "spotify-store" | "presence" } | null {
-    // 1. Check Vencord's built-in SpotifyControls store safely if enabled
-    const scPlugin = (window as any).Vencord?.Plugins?.plugins?.SpotifyControls;
-    const store = scPlugin?.SpotifyStore;
-    if (store?.track?.id) {
-        const isPlaying = Boolean(store.isPlaying);
-        const posMs = typeof store.position === "number" ? store.position : 0;
-        const durationMs = Number(store.track.duration) || 0;
-        const artists = Array.isArray(store.track.artists)
-            ? store.track.artists.map((a: any) => a.name).join("; ")
-            : store.track.artist || "Unknown Artist";
-        const coverUrl = store.track.album?.image?.url || null;
+    // 1. Direct Vencord SpotifyStore (exact millisecond socket position)
+    try {
+        const storeTrack = SpotifyStore?.track;
+        if (storeTrack?.id) {
+            const isPlaying = Boolean(SpotifyStore.isPlaying);
+            const posMs = typeof SpotifyStore.position === "number" ? SpotifyStore.position : 0;
+            const durationMs = Number(storeTrack.duration) || 0;
+            const artists = Array.isArray(storeTrack.artists)
+                ? storeTrack.artists.map((a: any) => a.name).join("; ")
+                : "Unknown Artist";
+            const coverUrl = storeTrack.album?.image?.url || null;
+
+            return {
+                track: {
+                    syncId: storeTrack.id,
+                    title: storeTrack.name || "Unknown Track",
+                    artist: artists,
+                    album: storeTrack.album?.name || "",
+                    coverUrl,
+                    durationMs,
+                },
+                positionMs: posMs,
+                isPlaying,
+                mode: "spotify-store",
+            };
+        }
+    } catch {}
+
+    // 2. Discord PresenceStore fallback
+    try {
+        const userId = UserStore?.getCurrentUser?.()?.id;
+        if (!userId || !PresenceStore?.getActivities) return null;
+
+        const activities = PresenceStore.getActivities(userId) || [];
+        const spotify = activities.find((a: any) => a.name === "Spotify" && a.type === 2);
+        if (!spotify) return null;
+
+        let coverUrl: string | null = null;
+        const rawImg: string | undefined = spotify.assets?.large_image;
+        if (rawImg?.startsWith("spotify:")) {
+            coverUrl = `https://scdn.co{rawImg.replace("spotify:", "")}`;
+        } else if (rawImg?.startsWith("http")) {
+            coverUrl = rawImg;
+        }
+
+        const start = spotify.timestamps?.start || Date.now();
+        const end = spotify.timestamps?.end || start;
+        const durationMs = Math.max(0, end - start);
+        const positionMs = Math.max(0, Date.now() - start);
 
         return {
             track: {
-                syncId: store.track.id,
-                title: store.track.name || "Unknown Track",
-                artist: artists,
-                album: store.track.album?.name || "",
+                syncId: spotify.sync_id || "",
+                title: spotify.details || "Unknown Track",
+                artist: spotify.state || "Unknown Artist",
+                album: spotify.assets?.large_text || "",
                 coverUrl,
                 durationMs,
             },
-            positionMs: posMs,
-            isPlaying,
-            mode: "spotify-store",
+            positionMs,
+            isPlaying: true,
+            mode: "presence",
         };
+    } catch {
+        return null;
     }
-
-    // 2. Fallback to Discord PresenceStore
-    const userId = UserStore?.getCurrentUser?.()?.id;
-    if (!userId || !PresenceStore?.getActivities) return null;
-
-    const activities = PresenceStore.getActivities(userId) || [];
-    const spotify = activities.find((a: any) => a.name === "Spotify" && a.type === 2);
-    if (!spotify || !spotify.timestamps) return null;
-
-    let coverUrl: string | null = null;
-    const rawImg: string | undefined = spotify.assets?.large_image;
-    if (rawImg?.startsWith("spotify:")) {
-        coverUrl = `https://scdn.co{rawImg.replace("spotify:", "")}`;
-    } else if (rawImg?.startsWith("http")) {
-        coverUrl = rawImg;
-    }
-
-    const durationMs = Math.max(0, spotify.timestamps.end - spotify.timestamps.start);
-    const positionMs = Math.max(0, Date.now() - spotify.timestamps.start);
-
-    return {
-        track: {
-            syncId: spotify.sync_id || "",
-            title: spotify.details || "Unknown Track",
-            artist: spotify.state || "Unknown Artist",
-            album: spotify.assets?.large_text || "",
-            coverUrl,
-            durationMs,
-        },
-        positionMs,
-        isPlaying: true,
-        mode: "presence",
-    };
 }
 
 function FloatingLyricsDock() {
@@ -1326,7 +1334,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyControls & Presence.",
+    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore & Presence.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
