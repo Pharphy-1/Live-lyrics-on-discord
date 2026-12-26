@@ -33,7 +33,6 @@ let lastSmtcState: SystemPlaybackState = {
 let psWorker: ChildProcessWithoutNullStreams | null = null;
 let psBuffer = "";
 
-// Persistent PowerShell loop that streams exact Windows Media Session timestamps every 120ms with zero startup lag
 const PERSISTENT_SMTC_SCRIPT = `
 $ErrorActionPreference = 'SilentlyContinue'
 [void][Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
@@ -66,15 +65,14 @@ while ($true) {
             $playing = ($pb.PlaybackStatus.ToString() -eq 'Playing')
             $posMs = [math]::Round($tl.Position.TotalMilliseconds)
             $durMs = [math]::Round($tl.EndTime.TotalMilliseconds)
-            $lastUpdated = $tl.LastUpdatedTime.ToUnixTimeMilliseconds()
-            Write-Output ("SMTC|" + $playing + "|" + $posMs + "|" + $durMs + "|" + $lastUpdated)
+            Write-Output ("SMTC|" + $playing + "|" + $posMs + "|" + $durMs)
         } else {
-            Write-Output "SMTC|False|0|0|0"
+            Write-Output "SMTC|False|0|0"
         }
     } catch {
-        Write-Output "SMTC|False|0|0|0"
+        Write-Output "SMTC|False|0|0"
     }
-    Start-Sleep -Milliseconds 120
+    Start-Sleep -Milliseconds 100
 }
 `;
 
@@ -95,19 +93,16 @@ function ensureSmtcWorker() {
 
             for (const line of lines) {
                 if (!line.startsWith("SMTC|")) continue;
-                const [, playingStr, posStr, durStr, updatedStr] = line.split("|");
+                const [, playingStr, posStr, durStr] = line.split("|");
                 const playing = playingStr === "True";
                 const posMs = Number(posStr) || 0;
                 const durMs = Number(durStr) || 0;
-                const lastUpdated = Number(updatedStr) || 0;
 
                 if (durMs > 0) {
-                    // Compensate for elapsed time since Windows last stamped tl.Position
-                    const driftSinceStamp = playing && lastUpdated > 0 ? Math.max(0, Math.min(3000, Date.now() - lastUpdated)) : 0;
                     lastSmtcState = {
                         available: true,
                         playing,
-                        positionMs: posMs + driftSinceStamp,
+                        positionMs: posMs,
                         durationMs: durMs,
                         title: "",
                         artist: "",
