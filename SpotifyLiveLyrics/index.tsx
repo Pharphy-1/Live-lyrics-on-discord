@@ -2,7 +2,7 @@ import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { findByPropsLazy } from "@webpack";
 import * as WebpackCommon from "@webpack/common";
-import { React, useEffect, useState } from "@webpack/common";
+import { React, useEffect, useRef, useState } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.SpotifyLiveLyrics as PluginNative<typeof import("./native")>;
 
@@ -20,6 +20,7 @@ interface TrackInfo {
     title: string;
     artist: string;
     album: string;
+    coverUrl: string | null;
     start: number;
     end: number;
 }
@@ -30,20 +31,22 @@ interface LyricsResult {
     source: string;
 }
 
+const lyricsCache = new Map<string, LyricsResult>();
+
 const SOURCES = [
-    { id: "auto", label: "Auto (All 12)" },
-    { id: "lrclib", label: "1. LRCLIB (Synced)" },
-    { id: "lyrist", label: "2. Lyrist" },
-    { id: "lyricsovh", label: "3. lyrics.ovh" },
-    { id: "netease", label: "4. NetEase (Synced)" },
-    { id: "qqmusic", label: "5. QQ Music (Synced)" },
-    { id: "kugou", label: "6. Kugou (Synced)" },
-    { id: "genius", label: "7. Genius.com" },
-    { id: "musixmatch", label: "8. Musixmatch" },
-    { id: "azlyrics", label: "9. AZLyrics" },
-    { id: "chartlyrics", label: "10. ChartLyrics" },
-    { id: "lyricsfreak", label: "11. LyricsFreak" },
-    { id: "songlyrics", label: "12. SongLyrics" },
+    { id: "auto", label: "Auto (12 Sites)" },
+    { id: "lrclib", label: "LRCLIB (Synced)" },
+    { id: "lyrist", label: "Lyrist" },
+    { id: "lyricsovh", label: "lyrics.ovh" },
+    { id: "netease", label: "NetEase (Synced)" },
+    { id: "qqmusic", label: "QQ Music (Synced)" },
+    { id: "kugou", label: "Kugou (Synced)" },
+    { id: "genius", label: "Genius.com" },
+    { id: "musixmatch", label: "Musixmatch" },
+    { id: "azlyrics", label: "AZLyrics" },
+    { id: "chartlyrics", label: "ChartLyrics" },
+    { id: "lyricsfreak", label: "LyricsFreak" },
+    { id: "songlyrics", label: "SongLyrics" },
 ];
 
 const settings = definePluginSettings({
@@ -77,6 +80,13 @@ function cleanTrackTitle(title: string): string {
         .trim();
 }
 
+function formatTime(ms: number): string {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
 function parseLRC(lrc: string): LyricLine[] {
     const lines: LyricLine[] = [];
     const regex = /\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)/;
@@ -101,38 +111,66 @@ function parseLRC(lrc: string): LyricLine[] {
     return lines.sort((a, b) => a.time - b.time);
 }
 
-// Direct CORS-safe Browser Sources (No Electron IPC needed)
-async function fetchDirectLrclib(title: string, artist: string, album: string, durationSec: number): Promise<LyricsResult | null> {
-    try {
-        if (artist && durationSec > 0) {
-            const exactUrl = buildFrontendUrl("lrclib.net", ["api", "get"], {
-                track_name: title,
-                artist_name: artist,
-                album_name: album,
-                duration: String(durationSec),
-            });
-            const exactRes = await fetch(exactUrl);
-            if (exactRes.ok) {
-                const data = await exactRes.json();
-                if (data?.syncedLyrics) return { synced: parseLRC(data.syncedLyrics), plain: data.plainLyrics || null, source: "LRCLIB (Synced)" };
-                if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
-            }
-        }
+function firstHit(promises: Promise<LyricsResult | null>[]): Promise<LyricsResult | null> {
+    return new Promise(resolve => {
+        let pending = promises.length;
+        if (pending === 0) return resolve(null);
 
-        const searchUrl = buildFrontendUrl("lrclib.net", ["api", "search"], {
-            q: `${title} ${artist}`.trim(),
-        });
-        const searchRes = await fetch(searchUrl);
-        if (searchRes.ok) {
-            const list = await searchRes.json();
-            if (Array.isArray(list) && list.length > 0) {
-                const best = list.find((r: any) => r.syncedLyrics) || list[0];
-                if (best?.syncedLyrics) return { synced: parseLRC(best.syncedLyrics), plain: best.plainLyrics || null, source: "LRCLIB (Synced)" };
-                if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
-            }
+        for (const p of promises) {
+            p.then(res => {
+                if (res && (res.synced.length > 0 || res.plain)) {
+                    resolve(res);
+                } else if (--pending === 0) {
+                    resolve(null);
+                }
+            }).catch(() => {
+                if (--pending === 0) resolve(null);
+            });
         }
-    } catch {}
-    return null;
+    });
+}
+
+async function fetchDirectLrclib(title: string, artist: string, album: string, durationSec: number): Promise<LyricsResult | null> {
+    const requests: Promise<LyricsResult | null>[] = [];
+
+    if (artist && durationSec > 0) {
+        const exactUrl = buildFrontendUrl("lrclib.net", ["api", "get"], {
+            track_name: title,
+            artist_name: artist,
+            album_name: album,
+            duration: String(durationSec),
+        });
+        requests.push(
+            fetch(exactUrl)
+                .then(r => (r.ok ? r.json() : null))
+                .then(data => {
+                    if (data?.syncedLyrics) return { synced: parseLRC(data.syncedLyrics), plain: data.plainLyrics || null, source: "LRCLIB" };
+                    if (data?.plainLyrics) return { synced: [], plain: data.plainLyrics, source: "LRCLIB" };
+                    return null;
+                })
+                .catch(() => null)
+        );
+    }
+
+    const searchUrl = buildFrontendUrl("lrclib.net", ["api", "search"], {
+        q: `${title} ${artist}`.trim(),
+    });
+    requests.push(
+        fetch(searchUrl)
+            .then(r => (r.ok ? r.json() : null))
+            .then(list => {
+                if (Array.isArray(list) && list.length > 0) {
+                    const best = list.find((r: any) => r.syncedLyrics) || list[0];
+                    if (best?.syncedLyrics) return { synced: parseLRC(best.syncedLyrics), plain: best.plainLyrics || null, source: "LRCLIB" };
+                    if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
+                }
+                return null;
+            })
+            .catch(() => null)
+    );
+
+    // Fire exact and fuzzy LRCLIB queries at the exact same time
+    return firstHit(requests);
 }
 
 async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsResult | null> {
@@ -164,60 +202,69 @@ async function resolveAllLyrics(
     artist: string,
     album: string,
     durationSec: number,
-    preferredSource: string
+    preferredSource: string,
+    bypassCache = false
 ): Promise<LyricsResult> {
+    const cacheKey = `${preferredSource}:${title.toLowerCase()}:${artist.toLowerCase()}`;
+    if (!bypassCache && lyricsCache.has(cacheKey)) {
+        return lyricsCache.get(cacheKey)!;
+    }
+
+    let result: LyricsResult | null = null;
+
     if (preferredSource === "lrclib") {
-        return (await fetchDirectLrclib(title, artist, album, durationSec)) || { synced: [], plain: null, source: "None (LRCLIB)" };
-    }
-    if (preferredSource === "lyrist") {
-        return (await fetchDirectLyrist(title, artist)) || { synced: [], plain: null, source: "None (Lyrist)" };
-    }
-    if (preferredSource === "lyricsovh") {
-        return (await fetchDirectLyricsOvh(title, artist)) || { synced: [], plain: null, source: "None (lyrics.ovh)" };
-    }
+        result = await fetchDirectLrclib(title, artist, album, durationSec);
+    } else if (preferredSource === "lyrist") {
+        result = await fetchDirectLyrist(title, artist);
+    } else if (preferredSource === "lyricsovh") {
+        result = await fetchDirectLyricsOvh(title, artist);
+    } else if (preferredSource === "auto") {
+        // Stage 1: LRCLIB (exact + fuzzy in parallel)
+        result = await fetchDirectLrclib(title, artist, album, durationSec);
 
-    if (preferredSource === "auto") {
-        // 1. Try direct browser APIs first (instant, zero IPC dependency)
-        const lrclib = await fetchDirectLrclib(title, artist, album, durationSec);
-        if (lrclib) return lrclib;
+        // Stage 2: Race ALL remaining 11 sources simultaneously (native + browser APIs)
+        if (!result) {
+            const fallbackRacers: Promise<LyricsResult | null>[] = [
+                fetchDirectLyrist(title, artist),
+                fetchDirectLyricsOvh(title, artist),
+            ];
 
-        // 2. Try native Electron scrapers (NetEase, QQ, Kugou, Genius, Musixmatch, AZLyrics, etc.)
-        if (Native?.searchNativeLyrics) {
-            try {
-                const nativeRes = await Native.searchNativeLyrics(title, artist, "auto");
-                if (nativeRes?.syncedLrc || nativeRes?.plain) {
-                    return {
-                        synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
-                        plain: nativeRes.plain,
-                        source: nativeRes.source,
-                    };
-                }
-            } catch {}
+            if (Native?.searchNativeLyrics) {
+                fallbackRacers.push(
+                    Native.searchNativeLyrics(title, artist, "auto")
+                        .then(nativeRes =>
+                            nativeRes?.syncedLrc || nativeRes?.plain
+                                ? {
+                                      synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                                      plain: nativeRes.plain,
+                                      source: nativeRes.source,
+                                  }
+                                : null
+                        )
+                        .catch(() => null)
+                );
+            }
+
+            result = await firstHit(fallbackRacers);
         }
-
-        // 3. Remaining direct browser APIs
-        const lyrist = await fetchDirectLyrist(title, artist);
-        if (lyrist) return lyrist;
-
-        const ovh = await fetchDirectLyricsOvh(title, artist);
-        if (ovh) return ovh;
-
-        return { synced: [], plain: null, source: "None (Checked 12 sources)" };
-    }
-
-    // Specific native source selected
-    if (Native?.searchNativeLyrics) {
+    } else if (Native?.searchNativeLyrics) {
         try {
             const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource);
-            return {
-                synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
-                plain: nativeRes.plain,
-                source: nativeRes.source,
-            };
+            if (nativeRes?.syncedLrc || nativeRes?.plain) {
+                result = {
+                    synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                    plain: nativeRes.plain,
+                    source: nativeRes.source,
+                };
+            }
         } catch {}
     }
 
-    return { synced: [], plain: null, source: `Restart Discord to use ${preferredSource}` };
+    const finalResult = result || { synced: [], plain: null, source: "None (Checked 12 sites)" };
+    if (finalResult.synced.length > 0 || finalResult.plain) {
+        lyricsCache.set(cacheKey, finalResult);
+    }
+    return finalResult;
 }
 
 function getCurrentSpotifyTrack(): TrackInfo | null {
@@ -228,11 +275,20 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
     const spotify = activities.find((a: any) => a.name === "Spotify" && a.type === 2);
     if (!spotify || !spotify.timestamps) return null;
 
+    let coverUrl: string | null = null;
+    const rawImg: string | undefined = spotify.assets?.large_image;
+    if (rawImg?.startsWith("spotify:")) {
+        coverUrl = `https://scdn.co{rawImg.replace("spotify:", "")}`;
+    } else if (rawImg?.startsWith("http")) {
+        coverUrl = rawImg;
+    }
+
     return {
         syncId: spotify.sync_id || `${spotify.details}-${spotify.state}`,
         title: spotify.details || "Unknown Track",
         artist: spotify.state || "Unknown Artist",
         album: spotify.assets?.large_text || "",
+        coverUrl,
         start: spotify.timestamps.start,
         end: spotify.timestamps.end,
     };
@@ -241,7 +297,9 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
 function FloatingLyricsDock() {
     const { timeOffsetMs, buttonLeftPx } = settings.use(["timeOffsetMs", "buttonLeftPx"]);
     const [isOpen, setIsOpen] = useState<boolean>(false);
+    const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
+    const [elapsedMs, setElapsedMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
     const [plainLyrics, setPlainLyrics] = useState<string | null>(null);
     const [source, setSource] = useState<string>("");
@@ -250,10 +308,12 @@ function FloatingLyricsDock() {
     const [reloadKey, setReloadKey] = useState<number>(0);
     const [loading, setLoading] = useState<boolean>(false);
     const [activeIndex, setActiveIndex] = useState<number>(-1);
+    const [copiedToast, setCopiedToast] = useState<string | null>(null);
 
     const [pos, setPos] = useState({ x: 150, y: 46 });
     const [dragging, setDragging] = useState(false);
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+    const activeLineRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
         const interval = setInterval(() => {
@@ -267,22 +327,32 @@ function FloatingLyricsDock() {
                 return prev;
             });
 
-            if (current && syncedLines.length > 0 && !customQuery) {
-                const elapsed = Date.now() - current.start + timeOffsetMs;
-                let idx = -1;
-                for (let i = 0; i < syncedLines.length; i++) {
-                    if (elapsed >= syncedLines[i].time) {
-                        idx = i;
-                    } else {
-                        break;
+            if (current) {
+                const nowElapsed = Math.max(0, Date.now() - current.start + timeOffsetMs);
+                setElapsedMs(nowElapsed);
+
+                if (syncedLines.length > 0 && !customQuery) {
+                    let idx = -1;
+                    for (let i = 0; i < syncedLines.length; i++) {
+                        if (nowElapsed >= syncedLines[i].time) {
+                            idx = i;
+                        } else {
+                            break;
+                        }
                     }
+                    setActiveIndex(idx);
                 }
-                setActiveIndex(idx);
             }
-        }, 250);
+        }, 200);
 
         return () => clearInterval(interval);
     }, [syncedLines, timeOffsetMs, customQuery]);
+
+    useEffect(() => {
+        if (activeIndex >= 0 && activeLineRef.current) {
+            activeLineRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+    }, [activeIndex]);
 
     useEffect(() => {
         if (!track && !customQuery.trim()) {
@@ -303,7 +373,7 @@ function FloatingLyricsDock() {
         const searchAlbum = track?.album || "";
         const durationSec = track ? Math.round((track.end - track.start) / 1000) : 0;
 
-        resolveAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource)
+        resolveAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource, reloadKey > 0)
             .then(result => {
                 if (cancelled) return;
                 setSyncedLines(result.synced);
@@ -313,7 +383,7 @@ function FloatingLyricsDock() {
             })
             .catch(() => {
                 if (cancelled) return;
-                setSource("Error querying sources");
+                setSource("Error");
                 setLoading(false);
             });
 
@@ -326,8 +396,8 @@ function FloatingLyricsDock() {
         if (!dragging) return;
         const onMove = (e: MouseEvent) => {
             setPos({
-                x: Math.max(0, Math.min(window.innerWidth - 360, e.clientX - dragOffset.x)),
-                y: Math.max(0, Math.min(window.innerHeight - 60, e.clientY - dragOffset.y)),
+                x: Math.max(0, Math.min(window.innerWidth - 380, e.clientX - dragOffset.x)),
+                y: Math.max(0, Math.min(window.innerHeight - 80, e.clientY - dragOffset.y)),
             });
         };
         const onUp = () => setDragging(false);
@@ -340,11 +410,20 @@ function FloatingLyricsDock() {
         };
     }, [dragging, dragOffset]);
 
+    const copyLine = (text: string) => {
+        navigator.clipboard?.writeText(text);
+        setCopiedToast("Copied line!");
+        setTimeout(() => setCopiedToast(null), 1400);
+    };
+
+    const durationMs = track ? Math.max(1, track.end - track.start) : 1;
+    const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
+
     return (
         <>
             <button
                 onClick={() => setIsOpen(o => !o)}
-                title={track ? `Lyrics: ${track.title} - ${track.artist.replace(/;/g, ",")}` : "Live Lyrics"}
+                title={track ? `${track.title} — ${track.artist.replace(/;/g, ", ")}` : "Live Lyrics"}
                 style={{
                     position: "fixed",
                     top: "8px",
@@ -352,17 +431,21 @@ function FloatingLyricsDock() {
                     zIndex: 999999,
                     height: "26px",
                     padding: "0 10px",
-                    borderRadius: "6px",
-                    border: "none",
-                    backgroundColor: isOpen ? "#1DB954" : "#5865F2",
+                    borderRadius: "999px",
+                    border: "1px solid rgba(255, 255, 255, 0.12)",
+                    background: isOpen
+                        ? "linear-gradient(135deg, #1DB954 0%, #169c46 100%)"
+                        : "rgba(30, 31, 34, 0.9)",
+                    backdropFilter: "blur(8px)",
                     color: "#ffffff",
-                    fontSize: "12px",
+                    fontSize: "11.5px",
                     fontWeight: 600,
                     cursor: "pointer",
                     display: "flex",
                     alignItems: "center",
                     gap: "6px",
-                    boxShadow: "0 2px 6px rgba(0, 0, 0, 0.35)",
+                    boxShadow: "0 2px 8px rgba(0, 0, 0, 0.35)",
+                    transition: "all 0.2s ease",
                     WebkitAppRegion: "no-drag",
                 } as React.CSSProperties}
             >
@@ -371,8 +454,8 @@ function FloatingLyricsDock() {
                         width: "7px",
                         height: "7px",
                         borderRadius: "50%",
-                        backgroundColor: track ? "#23a55a" : "#80848e",
-                        border: "1px solid rgba(255,255,255,0.6)",
+                        backgroundColor: track ? (isOpen ? "#ffffff" : "#1DB954") : "#72767d",
+                        boxShadow: track ? "0 0 6px #1DB954" : "none",
                         flexShrink: 0,
                     }}
                 />
@@ -385,241 +468,383 @@ function FloatingLyricsDock() {
                         position: "fixed",
                         left: `${pos.x}px`,
                         top: `${pos.y}px`,
-                        width: "360px",
-                        backgroundColor: "var(--background-floating, #18191c)",
-                        border: "1px solid var(--background-modifier-accent, #2f3136)",
-                        borderRadius: "10px",
-                        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.45)",
+                        width: "380px",
+                        borderRadius: "14px",
+                        border: "1px solid rgba(255, 255, 255, 0.12)",
+                        boxShadow: "0 16px 40px rgba(0, 0, 0, 0.65)",
                         zIndex: 999998,
-                        color: "var(--text-normal, #dcddde)",
+                        color: "#ffffff",
                         fontFamily: "var(--font-primary)",
                         overflow: "hidden",
                         userSelect: "none",
+                        backgroundColor: "#141518",
                     }}
                 >
-                    <div
-                        onMouseDown={e => {
-                            const tag = (e.target as HTMLElement).tagName;
-                            if (tag === "SELECT" || tag === "BUTTON" || tag === "INPUT") return;
-                            setDragging(true);
-                            setDragOffset({ x: e.clientX - pos.x, y: e.clientY - pos.y });
-                        }}
-                        style={{
-                            padding: "10px 12px",
-                            backgroundColor: "var(--background-secondary, #202225)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            cursor: "grab",
-                            borderBottom: "1px solid var(--background-modifier-accent)",
-                            gap: "6px",
-                        }}
-                    >
-                        <div style={{ overflow: "hidden", flex: 1 }}>
-                            <div
-                                style={{
-                                    fontWeight: 700,
-                                    fontSize: "13px",
-                                    whiteSpace: "nowrap",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    color: track ? "#1DB954" : "var(--text-normal)",
-                                }}
-                            >
-                                {customQuery.trim() ? customQuery : track ? track.title : "Live Lyrics"}
+                    {track?.coverUrl && (
+                        <div
+                            style={{
+                                position: "absolute",
+                                inset: "-20px",
+                                backgroundImage: `url(${track.coverUrl})`,
+                                backgroundSize: "cover",
+                                backgroundPosition: "center",
+                                filter: "blur(28px) brightness(0.32) saturate(1.4)",
+                                zIndex: 0,
+                                pointerEvents: "none",
+                                transition: "background-image 0.5s ease",
+                            }}
+                        />
+                    )}
+
+                    <div style={{ position: "relative", zIndex: 1 }}>
+                        <div
+                            onMouseDown={e => {
+                                const tag = (e.target as HTMLElement).tagName;
+                                if (tag === "SELECT" || tag === "BUTTON" || tag === "INPUT" || tag === "OPTION") return;
+                                setDragging(true);
+                                setDragOffset({ x: e.clientX - pos.x, y: e.clientY - pos.y });
+                            }}
+                            style={{
+                                padding: "12px 14px 10px 14px",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "10px",
+                                cursor: "grab",
+                                background: "rgba(0, 0, 0, 0.25)",
+                                borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
+                            }}
+                        >
+                            {track?.coverUrl ? (
+                                <img
+                                    src={track.coverUrl}
+                                    alt="Album cover"
+                                    style={{
+                                        width: "40px",
+                                        height: "40px",
+                                        borderRadius: "8px",
+                                        objectFit: "cover",
+                                        boxShadow: "0 4px 12px rgba(0, 0, 0, 0.45)",
+                                        flexShrink: 0,
+                                    }}
+                                />
+                            ) : (
+                                <div
+                                    style={{
+                                        width: "40px",
+                                        height: "40px",
+                                        borderRadius: "8px",
+                                        background: "rgba(255, 255, 255, 0.08)",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        fontSize: "16px",
+                                        flexShrink: 0,
+                                    }}
+                                >
+                                    ♪
+                                </div>
+                            )}
+
+                            <div style={{ overflow: "hidden", flex: 1 }}>
+                                <div
+                                    style={{
+                                        fontWeight: 700,
+                                        fontSize: "13.5px",
+                                        whiteSpace: "nowrap",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        color: "#ffffff",
+                                        letterSpacing: "-0.01em",
+                                    }}
+                                >
+                                    {customQuery.trim() ? customQuery : track ? track.title : "Live Lyrics"}
+                                </div>
+                                <div
+                                    style={{
+                                        fontSize: "11.5px",
+                                        color: "rgba(255, 255, 255, 0.68)",
+                                        whiteSpace: "nowrap",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        marginTop: "1px",
+                                    }}
+                                >
+                                    {customQuery.trim()
+                                        ? "Manual search"
+                                        : track
+                                          ? track.artist.replace(/;/g, ", ")
+                                          : "Waiting for Spotify..."}
+                                </div>
                             </div>
-                            <div
-                                style={{
-                                    fontSize: "11px",
-                                    color: "var(--text-muted)",
-                                    whiteSpace: "nowrap",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                }}
-                            >
-                                {customQuery.trim()
-                                    ? "Manual search"
-                                    : track
-                                      ? track.artist.replace(/;/g, ",")
-                                      : "Waiting for Spotify..."}
+
+                            <div style={{ display: "flex", alignItems: "center", gap: "4px", flexShrink: 0 }}>
+                                <button
+                                    onClick={() => setShowSearch(s => !s)}
+                                    title="Toggle Manual Search"
+                                    style={{
+                                        background: showSearch ? "rgba(255,255,255,0.18)" : "rgba(255,255,255,0.08)",
+                                        border: "none",
+                                        borderRadius: "6px",
+                                        color: "#ffffff",
+                                        cursor: "pointer",
+                                        width: "24px",
+                                        height: "24px",
+                                        fontSize: "12px",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                    }}
+                                >
+                                    ⌕
+                                </button>
+                                <button
+                                    onClick={() => setReloadKey(k => k + 1)}
+                                    title="Refresh Lyrics"
+                                    style={{
+                                        background: "rgba(255,255,255,0.08)",
+                                        border: "none",
+                                        borderRadius: "6px",
+                                        color: "#ffffff",
+                                        cursor: "pointer",
+                                        width: "24px",
+                                        height: "24px",
+                                        fontSize: "13px",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                    }}
+                                >
+                                    ↻
+                                </button>
+                                <button
+                                    onClick={() => setIsOpen(false)}
+                                    title="Close"
+                                    style={{
+                                        background: "rgba(255,255,255,0.08)",
+                                        border: "none",
+                                        borderRadius: "6px",
+                                        color: "rgba(255,255,255,0.8)",
+                                        cursor: "pointer",
+                                        width: "24px",
+                                        height: "24px",
+                                        fontSize: "12px",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                    }}
+                                >
+                                    ✕
+                                </button>
                             </div>
                         </div>
 
-                        <select
-                            value={preferredSource}
-                            onChange={e => setPreferredSource(e.target.value)}
-                            title="Select Lyrics Source (12 available)"
-                            style={{
-                                backgroundColor: "var(--background-tertiary, #2f3136)",
-                                color: "var(--text-normal)",
-                                border: "1px solid var(--background-modifier-accent)",
-                                borderRadius: "4px",
-                                fontSize: "11px",
-                                padding: "2px 4px",
-                                cursor: "pointer",
-                                maxWidth: "115px",
-                            }}
-                        >
-                            {SOURCES.map(s => (
-                                <option key={s.id} value={s.id}>
-                                    {s.label}
-                                </option>
-                            ))}
-                        </select>
-
-                        <button
-                            onClick={() => setReloadKey(k => k + 1)}
-                            style={{
-                                background: "transparent",
-                                border: "none",
-                                color: "var(--interactive-normal)",
-                                cursor: "pointer",
-                                fontSize: "14px",
-                                lineHeight: 1,
-                                padding: "2px 4px",
-                                flexShrink: 0,
-                            }}
-                            title="Retry Lyrics Search"
-                        >
-                            ↻
-                        </button>
-
-                        <button
-                            onClick={() => setIsOpen(false)}
-                            style={{
-                                background: "transparent",
-                                border: "none",
-                                color: "var(--interactive-normal)",
-                                cursor: "pointer",
-                                fontSize: "15px",
-                                lineHeight: 1,
-                                padding: "2px 4px",
-                                flexShrink: 0,
-                            }}
-                            title="Close"
-                        >
-                            ✕
-                        </button>
-                    </div>
-
-                    <div
-                        style={{
-                            padding: "6px 10px",
-                            backgroundColor: "var(--background-secondary-alt, #1c1e22)",
-                            borderBottom: "1px solid var(--background-modifier-accent)",
-                            display: "flex",
-                            gap: "6px",
-                        }}
-                    >
-                        <input
-                            type="text"
-                            value={customQuery}
-                            onChange={e => setCustomQuery(e.target.value)}
-                            onKeyDown={e => {
-                                if (e.key === "Enter") setReloadKey(k => k + 1);
-                            }}
-                            placeholder="Search any song & artist manually..."
-                            style={{
-                                flex: 1,
-                                backgroundColor: "var(--input-background, #111214)",
-                                color: "var(--text-normal)",
-                                border: "1px solid var(--background-modifier-accent)",
-                                borderRadius: "4px",
-                                fontSize: "11.5px",
-                                padding: "4px 8px",
-                                outline: "none",
-                            }}
-                        />
-                        <button
-                            onClick={() => setReloadKey(k => k + 1)}
-                            style={{
-                                backgroundColor: "#5865F2",
-                                color: "#fff",
-                                border: "none",
-                                borderRadius: "4px",
-                                fontSize: "11px",
-                                fontWeight: 600,
-                                padding: "0 8px",
-                                cursor: "pointer",
-                            }}
-                        >
-                            Search
-                        </button>
-                    </div>
-
-                    <div
-                        style={{
-                            padding: "14px 12px",
-                            maxHeight: "260px",
-                            overflowY: "auto",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "8px",
-                            textAlign: "center",
-                            userSelect: "text",
-                        }}
-                    >
-                        {!track && !customQuery.trim() && (
-                            <div style={{ color: "var(--text-muted)", fontSize: "13px", padding: "12px 0" }}>
-                                Play a song on Spotify or type a song name above to search 12 lyrics sites.
+                        {track && !customQuery.trim() && (
+                            <div style={{ padding: "0 14px", background: "rgba(0, 0, 0, 0.25)" }}>
+                                <div
+                                    style={{
+                                        height: "3px",
+                                        width: "100%",
+                                        backgroundColor: "rgba(255, 255, 255, 0.14)",
+                                        borderRadius: "999px",
+                                        overflow: "hidden",
+                                    }}
+                                >
+                                    <div
+                                        style={{
+                                            height: "100%",
+                                            width: `${progressPct}%`,
+                                            backgroundColor: "#1DB954",
+                                            transition: "width 0.2s linear",
+                                        }}
+                                    />
+                                </div>
+                                <div
+                                    style={{
+                                        display: "flex",
+                                        justifyContent: "space-between",
+                                        fontSize: "9.5px",
+                                        color: "rgba(255, 255, 255, 0.45)",
+                                        padding: "3px 0 6px 0",
+                                        fontVariantNumeric: "tabular-nums",
+                                    }}
+                                >
+                                    <span>{formatTime(elapsedMs)}</span>
+                                    <span>{formatTime(durationMs)}</span>
+                                </div>
                             </div>
                         )}
 
-                        {loading && (
-                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>
-                                Searching across 12 lyrics databases...
-                            </div>
-                        )}
-
-                        {!loading && syncedLines.length > 0 && (
-                            <>
-                                {syncedLines.slice(Math.max(0, activeIndex - 1), Math.max(4, activeIndex + 3)).map((line, i) => {
-                                    const realIdx = Math.max(0, activeIndex - 1) + i;
-                                    const isCurrent = realIdx === activeIndex;
-                                    return (
-                                        <div
-                                            key={`${line.time}-${realIdx}`}
-                                            style={{
-                                                fontSize: isCurrent ? "15px" : "12.5px",
-                                                fontWeight: isCurrent ? 700 : 400,
-                                                color: isCurrent ? "#ffffff" : "var(--text-muted)",
-                                                transform: isCurrent ? "scale(1.03)" : "scale(1)",
-                                                transition: "all 0.2s ease",
-                                                lineHeight: 1.35,
-                                            }}
-                                        >
-                                            {line.text}
-                                        </div>
-                                    );
-                                })}
-                            </>
-                        )}
-
-                        {!loading && syncedLines.length === 0 && plainLyrics && (
+                        {showSearch && (
                             <div
                                 style={{
-                                    fontSize: "12.5px",
-                                    whiteSpace: "pre-wrap",
-                                    textAlign: "left",
-                                    lineHeight: 1.45,
-                                    color: "var(--text-normal)",
+                                    padding: "8px 12px",
+                                    backgroundColor: "rgba(0, 0, 0, 0.35)",
+                                    borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "6px",
                                 }}
                             >
-                                {plainLyrics}
+                                <div style={{ display: "flex", gap: "6px" }}>
+                                    <input
+                                        type="text"
+                                        value={customQuery}
+                                        onChange={e => setCustomQuery(e.target.value)}
+                                        onKeyDown={e => {
+                                            if (e.key === "Enter") setReloadKey(k => k + 1);
+                                        }}
+                                        placeholder="Type song & artist..."
+                                        style={{
+                                            flex: 1,
+                                            backgroundColor: "rgba(0, 0, 0, 0.45)",
+                                            color: "#ffffff",
+                                            border: "1px solid rgba(255, 255, 255, 0.14)",
+                                            borderRadius: "6px",
+                                            fontSize: "11.5px",
+                                            padding: "5px 8px",
+                                            outline: "none",
+                                        }}
+                                    />
+                                    <button
+                                        onClick={() => setReloadKey(k => k + 1)}
+                                        style={{
+                                            backgroundColor: "#1DB954",
+                                            color: "#000000",
+                                            border: "none",
+                                            borderRadius: "6px",
+                                            fontSize: "11px",
+                                            fontWeight: 700,
+                                            padding: "0 10px",
+                                            cursor: "pointer",
+                                        }}
+                                    >
+                                        Go
+                                    </button>
+                                </div>
+
+                                <select
+                                    value={preferredSource}
+                                    onChange={e => setPreferredSource(e.target.value)}
+                                    style={{
+                                        backgroundColor: "rgba(0, 0, 0, 0.45)",
+                                        color: "#ffffff",
+                                        border: "1px solid rgba(255, 255, 255, 0.14)",
+                                        borderRadius: "6px",
+                                        fontSize: "11px",
+                                        padding: "4px 6px",
+                                        cursor: "pointer",
+                                        width: "100%",
+                                    }}
+                                >
+                                    {SOURCES.map(s => (
+                                        <option key={s.id} value={s.id} style={{ backgroundColor: "#18191c", color: "#fff" }}>
+                                            Source: {s.label}
+                                        </option>
+                                    ))}
+                                </select>
                             </div>
                         )}
 
-                        {!loading && syncedLines.length === 0 && !plainLyrics && (track || customQuery.trim()) && (
-                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>
-                                No lyrics found across any of the 12 sources.
-                            </div>
-                        )}
+                        <div
+                            style={{
+                                padding: "18px 18px",
+                                height: "250px",
+                                overflowY: "auto",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: "12px",
+                                textAlign: "center",
+                                scrollbarWidth: "none",
+                                maskImage: "linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)",
+                                WebkitMaskImage: "linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)",
+                            }}
+                        >
+                            {!track && !customQuery.trim() && (
+                                <div style={{ color: "rgba(255,255,255,0.55)", fontSize: "13px", margin: "auto 0" }}>
+                                    Play a track on Spotify or click <b>⌕</b> to search 12 lyrics sites.
+                                </div>
+                            )}
 
-                        {!loading && (track || customQuery.trim()) && (
-                            <div style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "6px", opacity: 0.75 }}>
-                                Source: {source}
-                            </div>
-                        )}
+                            {loading && (
+                                <div style={{ color: "rgba(255,255,255,0.65)", fontSize: "13px", margin: "auto 0" }}>
+                                    Fetching lyrics...
+                                </div>
+                            )}
+
+                            {!loading && syncedLines.length > 0 && (
+                                <>
+                                    <div style={{ height: "60px", flexShrink: 0 }} />
+                                    {syncedLines.map((line, idx) => {
+                                        const isCurrent = idx === activeIndex;
+                                        const isPast = idx < activeIndex;
+                                        return (
+                                            <div
+                                                key={`${line.time}-${idx}`}
+                                                ref={isCurrent ? activeLineRef : null}
+                                                onClick={() => copyLine(line.text)}
+                                                title="Click to copy line"
+                                                style={{
+                                                    fontSize: isCurrent ? "16.5px" : "13.5px",
+                                                    fontWeight: isCurrent ? 800 : 500,
+                                                    color: isCurrent
+                                                        ? "#ffffff"
+                                                        : isPast
+                                                          ? "rgba(255, 255, 255, 0.35)"
+                                                          : "rgba(255, 255, 255, 0.55)",
+                                                    transform: isCurrent ? "scale(1.04)" : "scale(1)",
+                                                    textShadow: isCurrent ? "0 2px 14px rgba(255, 255, 255, 0.35)" : "none",
+                                                    transition: "all 0.25s cubic-bezier(0.22, 1, 0.36, 1)",
+                                                    lineHeight: 1.4,
+                                                    cursor: "pointer",
+                                                    padding: "2px 4px",
+                                                }}
+                                            >
+                                                {line.text}
+                                            </div>
+                                        );
+                                    })}
+                                    <div style={{ height: "60px", flexShrink: 0 }} />
+                                </>
+                            )}
+
+                            {!loading && syncedLines.length === 0 && plainLyrics && (
+                                <div
+                                    style={{
+                                        fontSize: "13px",
+                                        whiteSpace: "pre-wrap",
+                                        textAlign: "left",
+                                        lineHeight: 1.55,
+                                        color: "rgba(255, 255, 255, 0.9)",
+                                        userSelect: "text",
+                                        padding: "8px 0",
+                                    }}
+                                >
+                                    {plainLyrics}
+                                </div>
+                            )}
+
+                            {!loading && syncedLines.length === 0 && !plainLyrics && (track || customQuery.trim()) && (
+                                <div style={{ color: "rgba(255,255,255,0.55)", fontSize: "13px", margin: "auto 0" }}>
+                                    No lyrics found for this track.
+                                </div>
+                            )}
+                        </div>
+
+                        <div
+                            style={{
+                                padding: "6px 14px",
+                                background: "rgba(0, 0, 0, 0.3)",
+                                borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                fontSize: "10px",
+                                color: "rgba(255, 255, 255, 0.45)",
+                            }}
+                        >
+                            <span>{copiedToast ? `✓ ${copiedToast}` : "Click any line to copy"}</span>
+                            <span>{source && source !== "None" ? source : "12 Sources Ready"}</span>
+                        </div>
                     </div>
                 </div>
             )}
@@ -632,7 +857,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Floating live lyrics window that searches 12+ sites (LRCLIB, Genius, Musixmatch, AZLyrics, NetEase, QQ, Kugou, etc.).",
+    description: "Glassmorphic floating live lyrics window with album art backdrop, progress bar, and 12 fast parallel lyrics sources.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
