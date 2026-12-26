@@ -3,7 +3,7 @@ import { SpotifyStore } from "@plugins/spotifyControls/SpotifyStore";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { findByPropsLazy, findStoreLazy } from "@webpack";
 import * as WebpackCommon from "@webpack/common";
-import { React, useEffect, useRef, useState } from "@webpack/common";
+import { React, useEffect, useMemo, useRef, useState } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.SpotifyLiveLyrics as PluginNative<typeof import("./native")>;
 
@@ -42,6 +42,24 @@ interface LyricsResult {
     quality: number;
 }
 
+interface ScatteredChar {
+    char: string;
+    appearTime: number;
+    xOffset: number;
+    yOffset: number;
+    rotate: number;
+    scale: number;
+    isSpace: boolean;
+    isAccent: boolean;
+}
+
+interface ScatteredLineLayout {
+    baseX: number; // percentage 12..78
+    baseY: number; // percentage 14..82
+    tilt: number;
+    chars: ScatteredChar[];
+}
+
 const lyricsCache = new Map<string, LyricsResult>();
 
 const SOURCES = [
@@ -69,12 +87,98 @@ const settings = definePluginSettings({
         description: "Horizontal position (left in px) of the top-left toggle button",
         default: 150,
     },
+    minimizedScatterOverlay: {
+        type: OptionType.BOOLEAN,
+        description: "Show Limbus/LoR-style scattered letter-by-letter lyrics on screen when minimized",
+        default: true,
+    },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
         description: "Animate word-by-word on unsynced lyrics only when no synced source exists",
         default: true,
     },
 });
+
+function seededRandom(seed: number): () => number {
+    let s = seed % 2147483647;
+    if (s <= 0) s += 2147483646;
+    return () => {
+        s = (s * 16807) % 2147483647;
+        return (s - 1) / 2147483646;
+    };
+}
+
+function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLineLayout {
+    const rand = seededRandom((line.time || 1) + lineIndex * 9973);
+
+    // Pick a random screen region avoiding edges and top bar
+    const baseX = 12 + rand() * 56; // 12% to 68% vw
+    const baseY = 14 + rand() * 68; // 14% to 82% vh
+    const tilt = (rand() - 0.5) * 14; // -7deg to +7deg overall line tilt
+
+    const chars: ScatteredChar[] = [];
+
+    if (line.isInstrumental) {
+        chars.push({
+            char: "♪",
+            appearTime: line.time,
+            xOffset: 0,
+            yOffset: 0,
+            rotate: (rand() - 0.5) * 16,
+            scale: 1.35,
+            isSpace: false,
+            isAccent: true,
+        });
+        return { baseX, baseY, tilt, chars };
+    }
+
+    const words = line.words.length > 0 ? line.words : buildInterpolatedWords(line.text, line.time, line.endTime);
+    let cursorX = 0;
+
+    words.forEach((wt, wIdx) => {
+        const letters = Array.from(wt.word);
+        const wordSpan = Math.max(80, (wt.endTime - wt.time) * 0.85);
+        const step = letters.length > 1 ? wordSpan / letters.length : 0;
+
+        letters.forEach((ch, cIdx) => {
+            const jitterY = (rand() - 0.5) * 18;
+            const jitterX = (rand() - 0.5) * 4;
+            const rot = (rand() - 0.5) * 22;
+            const scale = 0.92 + rand() * 0.32;
+            const isAccent = cIdx === 0 && (wIdx === 0 || rand() > 0.55);
+
+            chars.push({
+                char: ch,
+                appearTime: wt.time + cIdx * step,
+                xOffset: cursorX + jitterX,
+                yOffset: jitterY,
+                rotate: rot,
+                scale,
+                isSpace: false,
+                isAccent,
+            });
+
+            cursorX += ch === "i" || ch === "l" || ch === "'" || ch === "." || ch === "," ? 11 : 17;
+        });
+
+        // Space after word
+        if (wIdx < words.length - 1) {
+            chars.push({
+                char: " ",
+                appearTime: wt.endTime,
+                xOffset: cursorX,
+                yOffset: 0,
+                rotate: 0,
+                scale: 1,
+                isSpace: true,
+                isAccent: false,
+            });
+            cursorX += 14;
+        }
+    });
+
+    return { baseX, baseY, tilt, chars };
+}
 
 function cleanTrackTitle(title: string): string {
     return title
@@ -432,9 +536,10 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
 }
 
 function FloatingLyricsDock() {
-    const { timeOffsetMs, buttonLeftPx, autoEstimatePlainSync, spotifySpDcCookie } = settings.use([
+    const { timeOffsetMs, buttonLeftPx, minimizedScatterOverlay, autoEstimatePlainSync, spotifySpDcCookie } = settings.use([
         "timeOffsetMs",
         "buttonLeftPx",
+        "minimizedScatterOverlay",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
     ]);
@@ -603,16 +708,11 @@ function FloatingLyricsDock() {
     const durationMs = track?.durationMs || 1;
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
     const currentLine = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex] : null;
-    const pillText =
-        track && !isOpen
-            ? currentLine
-                ? currentLine.isInstrumental
-                    ? "♪"
-                    : currentLine.text
-                : !isPaused
-                  ? "♪"
-                  : "Lyrics"
-            : "Lyrics";
+
+    const scatterLayout = useMemo(() => {
+        if (!currentLine) return null;
+        return buildScatteredLayout(currentLine, activeIndex);
+    }, [currentLine, activeIndex]);
 
     return (
         <>
@@ -621,7 +721,100 @@ function FloatingLyricsDock() {
                     0%, 100% { opacity: 0.72; transform: scale(0.96); }
                     50% { opacity: 1; transform: scale(1.08); }
                 }
+                @keyframes pmLetterSnap {
+                    0% {
+                        opacity: 0;
+                        filter: blur(6px);
+                        transform: translate(var(--tx), calc(var(--ty) - 14px)) rotate(calc(var(--rot) * 1.8)) scale(1.45);
+                    }
+                    65% {
+                        opacity: 1;
+                        filter: blur(0px);
+                        transform: translate(var(--tx), calc(var(--ty) + 2px)) rotate(calc(var(--rot) * 0.85)) scale(0.96);
+                    }
+                    100% {
+                        opacity: 1;
+                        filter: blur(0px);
+                        transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--sc));
+                    }
+                }
+                @keyframes pmLetterDrift {
+                    0%, 100% {
+                        transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--sc));
+                    }
+                    50% {
+                        transform: translate(var(--tx), calc(var(--ty) - 3px)) rotate(calc(var(--rot) + 1.5deg)) scale(var(--sc));
+                    }
+                }
             `}</style>
+
+            {/* Limbus / LoR-inspired Kinetic Scatter Overlay when minimized */}
+            {!isOpen && minimizedScatterOverlay && track && scatterLayout && currentLine && (
+                <div
+                    key={`${track.syncId}-${activeIndex}`}
+                    style={{
+                        position: "fixed",
+                        inset: 0,
+                        pointerEvents: "none",
+                        zIndex: 999990,
+                        overflow: "hidden",
+                    }}
+                >
+                    <div
+                        style={{
+                            position: "absolute",
+                            left: `${scatterLayout.baseX}%`,
+                            top: `${scatterLayout.baseY}%`,
+                            transform: `rotate(${scatterLayout.tilt}deg)`,
+                            transformOrigin: "left center",
+                        }}
+                    >
+                        {scatterLayout.chars.map((c, idx) => {
+                            if (c.isSpace) return null;
+                            const isVisible = elapsedMs >= c.appearTime;
+                            if (!isVisible) return null;
+
+                            return (
+                                <span
+                                    key={idx}
+                                    style={{
+                                        position: "absolute",
+                                        left: 0,
+                                        top: 0,
+                                        fontFamily: "'Cinzel', 'Playfair Display', 'Georgia', serif",
+                                        fontSize: currentLine.isInstrumental ? "34px" : c.isAccent ? "28px" : "23px",
+                                        fontWeight: c.isAccent ? 800 : 600,
+                                        letterSpacing: "0.04em",
+                                        color: currentLine.isInstrumental
+                                            ? "#e6c373"
+                                            : c.isAccent
+                                              ? "#f7d488"
+                                              : "#f3ede0",
+                                        textShadow: currentLine.isInstrumental
+                                            ? "0 0 18px rgba(212, 56, 44, 0.9), 0 2px 10px rgba(0, 0, 0, 0.95)"
+                                            : c.isAccent
+                                              ? "0 0 14px rgba(196, 43, 43, 0.85), 0 2px 8px rgba(0, 0, 0, 0.95)"
+                                              : "0 0 10px rgba(0, 0, 0, 0.95), 0 2px 6px rgba(0, 0, 0, 0.9)",
+                                        userSelect: "none",
+                                        whiteSpace: "pre",
+                                        "--tx": `${c.xOffset}px`,
+                                        "--ty": `${c.yOffset}px`,
+                                        "--rot": `${c.rotate}deg`,
+                                        "--sc": c.scale,
+                                        animation: currentLine.isInstrumental
+                                            ? "pmLetterSnap 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.35s infinite"
+                                            : "pmLetterSnap 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards",
+                                    } as React.CSSProperties}
+                                >
+                                    {c.char}
+                                </span>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
+
+            {/* Top-left Pill Toggle Button */}
             <button
                 onClick={() => setIsOpen(o => !o)}
                 title={
@@ -635,8 +828,7 @@ function FloatingLyricsDock() {
                     left: `${buttonLeftPx}px`,
                     zIndex: 999999,
                     height: "26px",
-                    maxWidth: "240px",
-                    padding: "0 10px",
+                    padding: "0 11px",
                     borderRadius: "999px",
                     border: "1px solid rgba(255, 255, 255, 0.14)",
                     background: isOpen
@@ -644,7 +836,7 @@ function FloatingLyricsDock() {
                         : "rgba(24, 25, 28, 0.92)",
                     backdropFilter: "blur(8px)",
                     color: "#ffffff",
-                    fontSize: pillText === "♪" ? "14px" : "11.5px",
+                    fontSize: "11.5px",
                     fontWeight: 600,
                     cursor: "pointer",
                     display: "flex",
@@ -665,15 +857,7 @@ function FloatingLyricsDock() {
                         flexShrink: 0,
                     }}
                 />
-                <span
-                    style={{
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                    }}
-                >
-                    {pillText}
-                </span>
+                <span>Lyrics</span>
             </button>
 
             {isOpen && (
