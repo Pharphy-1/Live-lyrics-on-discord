@@ -23,6 +23,7 @@ interface LyricLine {
     text: string;
     words: WordToken[];
     hasNativeWordSync: boolean;
+    isInstrumental?: boolean;
 }
 
 interface TrackInfo {
@@ -137,6 +138,73 @@ function buildInterpolatedWords(text: string, startTime: number, endTime: number
     });
 }
 
+function injectInstrumentalBreaks(lines: LyricLine[], trackDurationMs = 0): LyricLine[] {
+    if (lines.length === 0) return lines;
+    const result: LyricLine[] = [];
+
+    const INTRO_THRESHOLD_MS = 2500;
+    const GAP_THRESHOLD_MS = 4500;
+
+    if (lines[0].time > INTRO_THRESHOLD_MS) {
+        result.push({
+            time: 0,
+            endTime: lines[0].time,
+            text: "♪",
+            words: [],
+            hasNativeWordSync: false,
+            isInstrumental: true,
+        });
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const isOnlyNote = /^[♪♫♩♬\s]+$/.test(line.text);
+
+        if (isOnlyNote) {
+            result.push({
+                ...line,
+                text: "♪",
+                words: [],
+                isInstrumental: true,
+            });
+            continue;
+        }
+
+        const nextLineStart =
+            i + 1 < lines.length
+                ? lines[i + 1].time
+                : trackDurationMs > line.time
+                  ? trackDurationMs
+                  : line.endTime;
+
+        const sungEnd =
+            line.hasNativeWordSync && line.words.length > 0
+                ? line.words[line.words.length - 1].endTime
+                : Math.min(nextLineStart, line.time + Math.max(2500, Math.min(5500, line.text.length * 90)));
+
+        const silentGap = nextLineStart - sungEnd;
+        if (silentGap >= GAP_THRESHOLD_MS) {
+            const breakStart = Math.round(sungEnd + 600);
+            result.push({
+                ...line,
+                endTime: breakStart,
+            });
+            result.push({
+                time: breakStart,
+                endTime: nextLineStart,
+                text: "♪",
+                words: [],
+                hasNativeWordSync: false,
+                isInstrumental: true,
+            });
+        } else {
+            result.push(line);
+        }
+    }
+
+    return result;
+}
+
 function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
     const rawEntries: { time: number; rawBody: string }[] = [];
     const lineTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
@@ -173,7 +241,7 @@ function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
 
     const wordTagRegex = /<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)/g;
 
-    return dedupedEntries.map((entry, idx) => {
+    const parsedLines = dedupedEntries.map((entry, idx) => {
         const nextTime =
             idx + 1 < dedupedEntries.length
                 ? dedupedEntries[idx + 1].time
@@ -227,6 +295,8 @@ function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
             hasNativeWordSync: false,
         };
     });
+
+    return injectInstrumentalBreaks(parsedLines, trackDurationMs);
 }
 
 function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[] {
@@ -237,7 +307,6 @@ function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[]
 
     if (rawLines.length === 0 || durationMs <= 0) return [];
 
-    // Start immediately (0.5s) instead of waiting 10 seconds
     const startPad = 500;
     const usableDuration = Math.max(1000, durationMs - 2500);
     const step = usableDuration / rawLines.length;
@@ -431,7 +500,6 @@ function streamAllLyrics(
             );
         }
 
-        // Exact artist+title AND title-only (catches covers like CottontailVA -> original LRCLIB timestamps!)
         racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
         if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
         racers.push(fetchDirectLyrist(title, artist));
@@ -764,15 +832,31 @@ function FloatingLyricsDock() {
 
     const durationMs = track?.durationMs || 1;
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
-    const currentLineText = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex].text : null;
+    const currentLine = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex] : null;
+    const pillText =
+        track && !isOpen
+            ? currentLine
+                ? currentLine.isInstrumental
+                    ? "♪"
+                    : currentLine.text
+                : !isPaused
+                  ? "♪"
+                  : "Lyrics"
+            : "Lyrics";
 
     return (
         <>
+            <style>{`
+                @keyframes vcLyricsNotePulse {
+                    0%, 100% { opacity: 0.72; transform: scale(0.96); }
+                    50% { opacity: 1; transform: scale(1.08); }
+                }
+            `}</style>
             <button
                 onClick={() => setIsOpen(o => !o)}
                 title={
                     track
-                        ? `${track.title} — ${track.artist.replace(/;/g, ", ")}${currentLineText ? `\n♪ ${currentLineText}` : ""}`
+                        ? `${track.title} — ${track.artist.replace(/;/g, ", ")}${currentLine ? `\n♪ ${currentLine.text}` : ""}`
                         : "Live Lyrics"
                 }
                 style={{
@@ -790,7 +874,7 @@ function FloatingLyricsDock() {
                         : "rgba(24, 25, 28, 0.92)",
                     backdropFilter: "blur(8px)",
                     color: "#ffffff",
-                    fontSize: "11.5px",
+                    fontSize: pillText === "♪" ? "14px" : "11.5px",
                     fontWeight: 600,
                     cursor: "pointer",
                     display: "flex",
@@ -818,7 +902,7 @@ function FloatingLyricsDock() {
                         textOverflow: "ellipsis",
                     }}
                 >
-                    {track && currentLineText && !isOpen ? currentLineText : "Lyrics"}
+                    {pillText}
                 </span>
             </button>
 
@@ -1140,29 +1224,58 @@ function FloatingLyricsDock() {
                                         const isCurrent = idx === activeIndex;
                                         const isNext = idx === activeIndex + 1;
                                         const isPast = idx < activeIndex;
+                                        const isNote = Boolean(line.isInstrumental);
+
                                         return (
                                             <div
                                                 key={`${line.time}-${idx}`}
                                                 ref={isCurrent ? activeLineRef : null}
-                                                onClick={() => copyLine(line.text)}
-                                                title="Click to copy line"
+                                                onClick={() => !isNote && copyLine(line.text)}
+                                                title={isNote ? "Instrumental break" : "Click to copy line"}
                                                 style={{
-                                                    fontSize: isCurrent ? "19px" : isNext ? "15.5px" : "14.5px",
+                                                    fontSize: isNote
+                                                        ? isCurrent
+                                                            ? "22px"
+                                                            : "16px"
+                                                        : isCurrent
+                                                          ? "19px"
+                                                          : isNext
+                                                            ? "15.5px"
+                                                            : "14.5px",
                                                     fontWeight: isCurrent ? 800 : 600,
-                                                    color: isPast
-                                                        ? "rgba(255, 255, 255, 0.28)"
-                                                        : isNext
-                                                          ? "rgba(255, 255, 255, 0.65)"
-                                                          : "rgba(255, 255, 255, 0.42)",
+                                                    color: isNote
+                                                        ? isCurrent
+                                                            ? "#1DB954"
+                                                            : isPast
+                                                              ? "rgba(255, 255, 255, 0.2)"
+                                                              : "rgba(255, 255, 255, 0.45)"
+                                                        : isPast
+                                                          ? "rgba(255, 255, 255, 0.28)"
+                                                          : isNext
+                                                            ? "rgba(255, 255, 255, 0.65)"
+                                                            : "rgba(255, 255, 255, 0.42)",
                                                     transform: isCurrent ? "translateX(4px)" : "translateX(0)",
                                                     transition: "transform 0.2s ease, font-size 0.18s ease",
                                                     lineHeight: 1.4,
-                                                    cursor: "pointer",
+                                                    cursor: isNote ? "default" : "pointer",
                                                     borderLeft: isCurrent ? "3px solid #1DB954" : "3px solid transparent",
                                                     paddingLeft: "10px",
                                                 }}
                                             >
-                                                {isCurrent && line.words.length > 0 ? (
+                                                {isNote ? (
+                                                    <span
+                                                        style={{
+                                                            display: "inline-block",
+                                                            textShadow: isCurrent ? "0 0 14px rgba(29, 185, 84, 0.85)" : "none",
+                                                            animation:
+                                                                isCurrent && !isPaused
+                                                                    ? "vcLyricsNotePulse 1.4s ease-in-out infinite"
+                                                                    : "none",
+                                                        }}
+                                                    >
+                                                        ♪
+                                                    </span>
+                                                ) : isCurrent && line.words.length > 0 ? (
                                                     <span>
                                                         {line.words.map((wt, wIdx) => {
                                                             const sung = elapsedMs >= wt.time;
