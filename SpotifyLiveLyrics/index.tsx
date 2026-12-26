@@ -36,14 +36,14 @@ const lyricsCache = new Map<string, LyricsResult>();
 const SOURCES = [
     { id: "auto", label: "Auto (12 Sites)" },
     { id: "lrclib", label: "LRCLIB (Synced)" },
-    { id: "lyrist", label: "Lyrist" },
-    { id: "lyricsovh", label: "lyrics.ovh" },
     { id: "netease", label: "NetEase (Synced)" },
     { id: "qqmusic", label: "QQ Music (Synced)" },
     { id: "kugou", label: "Kugou (Synced)" },
     { id: "genius", label: "Genius.com" },
     { id: "musixmatch", label: "Musixmatch" },
     { id: "azlyrics", label: "AZLyrics" },
+    { id: "lyrist", label: "Lyrist" },
+    { id: "lyricsovh", label: "lyrics.ovh" },
     { id: "chartlyrics", label: "ChartLyrics" },
     { id: "lyricsfreak", label: "LyricsFreak" },
     { id: "songlyrics", label: "SongLyrics" },
@@ -59,6 +59,11 @@ const settings = definePluginSettings({
         type: OptionType.NUMBER,
         description: "Horizontal position (left in px) of the top-left toggle button",
         default: 150,
+    },
+    autoEstimatePlainSync: {
+        type: OptionType.BOOLEAN,
+        description: "Automatically advance line-by-line on unsynced lyrics using track duration",
+        default: true,
     },
 });
 
@@ -112,6 +117,26 @@ function parseLRC(lrc: string): LyricLine[] {
     }
 
     return lines.sort((a, b) => a.time - b.time);
+}
+
+// Generates timed lines from plain lyrics when a track only has unsynced text
+function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[] {
+    const rawLines = plain
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.length > 0 && !/^\[.*\]$/.test(l));
+
+    if (rawLines.length === 0 || durationMs <= 0) return [];
+
+    // Leave ~6% intro and ~5% outro padding so lyrics track naturally
+    const startPad = durationMs * 0.06;
+    const usableDuration = durationMs * 0.89;
+    const step = usableDuration / rawLines.length;
+
+    return rawLines.map((text, i) => ({
+        time: Math.round(startPad + i * step),
+        text,
+    }));
 }
 
 function firstHit(promises: Promise<LyricsResult | null>[]): Promise<LyricsResult | null> {
@@ -308,13 +333,19 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
 }
 
 function FloatingLyricsDock() {
-    const { timeOffsetMs, buttonLeftPx } = settings.use(["timeOffsetMs", "buttonLeftPx"]);
+    const { timeOffsetMs, buttonLeftPx, autoEstimatePlainSync } = settings.use([
+        "timeOffsetMs",
+        "buttonLeftPx",
+        "autoEstimatePlainSync",
+    ]);
     const [isOpen, setIsOpen] = useState<boolean>(false);
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
+    const [localOffsetMs, setLocalOffsetMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
     const [plainLyrics, setPlainLyrics] = useState<string | null>(null);
+    const [isEstimatedSync, setIsEstimatedSync] = useState<boolean>(false);
     const [source, setSource] = useState<string>("");
     const [preferredSource, setPreferredSource] = useState<string>("auto");
     const [customQuery, setCustomQuery] = useState<string>("");
@@ -329,6 +360,9 @@ function FloatingLyricsDock() {
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
 
+    const totalOffset = timeOffsetMs + localOffsetMs;
+
+    // Live playback clock + line tracker (runs every 150ms for crisp Spotify-like transitions)
     useEffect(() => {
         const interval = setInterval(() => {
             const current = getCurrentSpotifyTrack();
@@ -336,13 +370,14 @@ function FloatingLyricsDock() {
                 if (!current) return null;
                 if (!prev || prev.syncId !== current.syncId || prev.start !== current.start) {
                     setCustomQuery("");
+                    setLocalOffsetMs(0);
                     return current;
                 }
                 return prev;
             });
 
             if (current) {
-                const nowElapsed = Math.max(0, Date.now() - current.start + timeOffsetMs);
+                const nowElapsed = Math.max(0, Date.now() - current.start + totalOffset);
                 setElapsedMs(nowElapsed);
 
                 if (syncedLines.length > 0 && !customQuery) {
@@ -357,24 +392,27 @@ function FloatingLyricsDock() {
                     setActiveIndex(idx);
                 }
             }
-        }, 200);
+        }, 150);
 
         return () => clearInterval(interval);
-    }, [syncedLines, timeOffsetMs, customQuery]);
+    }, [syncedLines, totalOffset, customQuery]);
 
+    // Smoothly keep the active line centered in the Spotify-style lyric viewport
     useEffect(() => {
         const box = scrollBoxRef.current;
         const lineEl = activeLineRef.current;
         if (!box || !lineEl || activeIndex < 0) return;
 
-        const targetTop = lineEl.offsetTop - box.clientHeight / 2 + lineEl.clientHeight / 2;
+        const targetTop = lineEl.offsetTop - box.clientHeight * 0.42 + lineEl.clientHeight / 2;
         box.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
     }, [activeIndex]);
 
+    // Fetch lyrics when track or source changes
     useEffect(() => {
         if (!track && !customQuery.trim()) {
             setSyncedLines([]);
             setPlainLyrics(null);
+            setIsEstimatedSync(false);
             setActiveIndex(-1);
             return;
         }
@@ -383,18 +421,33 @@ function FloatingLyricsDock() {
         setLoading(true);
         setSyncedLines([]);
         setPlainLyrics(null);
+        setIsEstimatedSync(false);
         setActiveIndex(-1);
 
         const searchTitle = customQuery.trim() ? customQuery.trim() : cleanTrackTitle(track!.title);
         const searchArtist = customQuery.trim() ? "" : track!.artist.split(";")[0].trim();
         const searchAlbum = track?.album || "";
-        const durationSec = track ? Math.round((track.end - track.start) / 1000) : 0;
+        const durationMs = track ? Math.max(0, track.end - track.start) : 0;
+        const durationSec = Math.round(durationMs / 1000);
 
         resolveAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource, reloadKey > 0)
             .then(result => {
                 if (cancelled) return;
-                setSyncedLines(result.synced);
-                setPlainLyrics(result.plain);
+
+                if (result.synced.length > 0) {
+                    setSyncedLines(result.synced);
+                    setPlainLyrics(result.plain);
+                    setIsEstimatedSync(false);
+                } else if (result.plain && autoEstimatePlainSync && durationMs > 0 && !customQuery.trim()) {
+                    setSyncedLines(estimateSyncedFromPlain(result.plain, durationMs));
+                    setPlainLyrics(result.plain);
+                    setIsEstimatedSync(true);
+                } else {
+                    setSyncedLines([]);
+                    setPlainLyrics(result.plain);
+                    setIsEstimatedSync(false);
+                }
+
                 setSource(result.source);
                 setLoading(false);
             })
@@ -407,13 +460,13 @@ function FloatingLyricsDock() {
         return () => {
             cancelled = true;
         };
-    }, [track?.syncId, preferredSource, reloadKey]);
+    }, [track?.syncId, preferredSource, reloadKey, autoEstimatePlainSync]);
 
     useEffect(() => {
         if (!dragging) return;
         const onMove = (e: MouseEvent) => {
             setPos({
-                x: Math.max(0, Math.min(window.innerWidth - 380, e.clientX - dragOffset.x)),
+                x: Math.max(0, Math.min(window.innerWidth - 390, e.clientX - dragOffset.x)),
                 y: Math.max(0, Math.min(window.innerHeight - 80, e.clientY - dragOffset.y)),
             });
         };
@@ -429,30 +482,37 @@ function FloatingLyricsDock() {
 
     const copyLine = (text: string) => {
         navigator.clipboard?.writeText(text);
-        setCopiedToast("Copied line!");
-        setTimeout(() => setCopiedToast(null), 1400);
+        setCopiedToast("Copied!");
+        setTimeout(() => setCopiedToast(null), 1300);
     };
 
     const durationMs = track ? Math.max(1, track.end - track.start) : 1;
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
+    const currentLineText = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex].text : null;
 
     return (
         <>
+            {/* Top-Left Pill Button with Live Active Lyric Preview */}
             <button
                 onClick={() => setIsOpen(o => !o)}
-                title={track ? `${track.title} — ${track.artist.replace(/;/g, ", ")}` : "Live Lyrics"}
+                title={
+                    track
+                        ? `${track.title} — ${track.artist.replace(/;/g, ", ")}${currentLineText ? `\n♪ ${currentLineText}` : ""}`
+                        : "Live Lyrics"
+                }
                 style={{
                     position: "fixed",
                     top: "8px",
                     left: `${buttonLeftPx}px`,
                     zIndex: 999999,
                     height: "26px",
+                    maxWidth: "240px",
                     padding: "0 10px",
                     borderRadius: "999px",
-                    border: "1px solid rgba(255, 255, 255, 0.12)",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
                     background: isOpen
-                        ? "linear-gradient(135deg, #1DB954 0%, #169c46 100%)"
-                        : "rgba(30, 31, 34, 0.9)",
+                        ? "linear-gradient(135deg, #1DB954 0%, #159643 100%)"
+                        : "rgba(24, 25, 28, 0.92)",
                     backdropFilter: "blur(8px)",
                     color: "#ffffff",
                     fontSize: "11.5px",
@@ -476,36 +536,46 @@ function FloatingLyricsDock() {
                         flexShrink: 0,
                     }}
                 />
-                <span>Lyrics</span>
+                <span
+                    style={{
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                    }}
+                >
+                    {track && currentLineText && !isOpen ? currentLineText : "Lyrics"}
+                </span>
             </button>
 
+            {/* Spotify-Style Floating Karaoke Player */}
             {isOpen && (
                 <div
                     style={{
                         position: "fixed",
                         left: `${pos.x}px`,
                         top: `${pos.y}px`,
-                        width: "380px",
-                        borderRadius: "14px",
-                        border: "1px solid rgba(255, 255, 255, 0.12)",
-                        boxShadow: "0 16px 40px rgba(0, 0, 0, 0.65)",
+                        width: "390px",
+                        borderRadius: "16px",
+                        border: "1px solid rgba(255, 255, 255, 0.14)",
+                        boxShadow: "0 20px 50px rgba(0, 0, 0, 0.72)",
                         zIndex: 999998,
                         color: "#ffffff",
                         fontFamily: "var(--font-primary)",
                         overflow: "hidden",
                         userSelect: "none",
-                        backgroundColor: "#141518",
+                        backgroundColor: "#121316",
                     }}
                 >
+                    {/* Dynamic Blurred Album Backdrop */}
                     {track?.coverUrl && (
                         <div
                             style={{
                                 position: "absolute",
-                                inset: "-20px",
+                                inset: "-25px",
                                 backgroundImage: `url(${track.coverUrl})`,
                                 backgroundSize: "cover",
                                 backgroundPosition: "center",
-                                filter: "blur(28px) brightness(0.32) saturate(1.4)",
+                                filter: "blur(32px) brightness(0.36) saturate(1.55)",
                                 zIndex: 0,
                                 pointerEvents: "none",
                                 transition: "background-image 0.5s ease",
@@ -514,6 +584,7 @@ function FloatingLyricsDock() {
                     )}
 
                     <div style={{ position: "relative", zIndex: 1 }}>
+                        {/* Draggable Header */}
                         <div
                             onMouseDown={e => {
                                 const tag = (e.target as HTMLElement).tagName;
@@ -536,25 +607,25 @@ function FloatingLyricsDock() {
                                     src={track.coverUrl}
                                     alt="Album cover"
                                     style={{
-                                        width: "40px",
-                                        height: "40px",
+                                        width: "42px",
+                                        height: "42px",
                                         borderRadius: "8px",
                                         objectFit: "cover",
-                                        boxShadow: "0 4px 12px rgba(0, 0, 0, 0.45)",
+                                        boxShadow: "0 4px 14px rgba(0, 0, 0, 0.5)",
                                         flexShrink: 0,
                                     }}
                                 />
                             ) : (
                                 <div
                                     style={{
-                                        width: "40px",
-                                        height: "40px",
+                                        width: "42px",
+                                        height: "42px",
                                         borderRadius: "8px",
                                         background: "rgba(255, 255, 255, 0.08)",
                                         display: "flex",
                                         alignItems: "center",
                                         justifyContent: "center",
-                                        fontSize: "16px",
+                                        fontSize: "18px",
                                         flexShrink: 0,
                                     }}
                                 >
@@ -566,7 +637,7 @@ function FloatingLyricsDock() {
                                 <div
                                     style={{
                                         fontWeight: 700,
-                                        fontSize: "13.5px",
+                                        fontSize: "14px",
                                         whiteSpace: "nowrap",
                                         overflow: "hidden",
                                         textOverflow: "ellipsis",
@@ -579,7 +650,7 @@ function FloatingLyricsDock() {
                                 <div
                                     style={{
                                         fontSize: "11.5px",
-                                        color: "rgba(255, 255, 255, 0.68)",
+                                        color: "rgba(255, 255, 255, 0.7)",
                                         whiteSpace: "nowrap",
                                         overflow: "hidden",
                                         textOverflow: "ellipsis",
@@ -590,22 +661,22 @@ function FloatingLyricsDock() {
                                         ? "Manual search"
                                         : track
                                           ? track.artist.replace(/;/g, ", ")
-                                          : "Waiting for Spotify..."}
+                                          : "Play a track on Spotify"}
                                 </div>
                             </div>
 
                             <div style={{ display: "flex", alignItems: "center", gap: "4px", flexShrink: 0 }}>
                                 <button
                                     onClick={() => setShowSearch(s => !s)}
-                                    title="Toggle Manual Search"
+                                    title="Search or Switch Source"
                                     style={{
-                                        background: showSearch ? "rgba(255,255,255,0.18)" : "rgba(255,255,255,0.08)",
+                                        background: showSearch ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.08)",
                                         border: "none",
                                         borderRadius: "6px",
                                         color: "#ffffff",
                                         cursor: "pointer",
-                                        width: "24px",
-                                        height: "24px",
+                                        width: "25px",
+                                        height: "25px",
                                         fontSize: "12px",
                                         display: "flex",
                                         alignItems: "center",
@@ -623,8 +694,8 @@ function FloatingLyricsDock() {
                                         borderRadius: "6px",
                                         color: "#ffffff",
                                         cursor: "pointer",
-                                        width: "24px",
-                                        height: "24px",
+                                        width: "25px",
+                                        height: "25px",
                                         fontSize: "13px",
                                         display: "flex",
                                         alignItems: "center",
@@ -642,8 +713,8 @@ function FloatingLyricsDock() {
                                         borderRadius: "6px",
                                         color: "rgba(255,255,255,0.8)",
                                         cursor: "pointer",
-                                        width: "24px",
-                                        height: "24px",
+                                        width: "25px",
+                                        height: "25px",
                                         fontSize: "12px",
                                         display: "flex",
                                         alignItems: "center",
@@ -655,13 +726,14 @@ function FloatingLyricsDock() {
                             </div>
                         </div>
 
+                        {/* Spotify Progress Bar */}
                         {track && !customQuery.trim() && (
                             <div style={{ padding: "0 14px", background: "rgba(0, 0, 0, 0.25)" }}>
                                 <div
                                     style={{
                                         height: "3px",
                                         width: "100%",
-                                        backgroundColor: "rgba(255, 255, 255, 0.14)",
+                                        backgroundColor: "rgba(255, 255, 255, 0.16)",
                                         borderRadius: "999px",
                                         overflow: "hidden",
                                     }}
@@ -671,7 +743,7 @@ function FloatingLyricsDock() {
                                             height: "100%",
                                             width: `${progressPct}%`,
                                             backgroundColor: "#1DB954",
-                                            transition: "width 0.2s linear",
+                                            transition: "width 0.15s linear",
                                         }}
                                     />
                                 </div>
@@ -680,7 +752,7 @@ function FloatingLyricsDock() {
                                         display: "flex",
                                         justifyContent: "space-between",
                                         fontSize: "9.5px",
-                                        color: "rgba(255, 255, 255, 0.45)",
+                                        color: "rgba(255, 255, 255, 0.5)",
                                         padding: "3px 0 6px 0",
                                         fontVariantNumeric: "tabular-nums",
                                     }}
@@ -691,11 +763,12 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
+                        {/* Collapsible Search & Source Drawer */}
                         {showSearch && (
                             <div
                                 style={{
                                     padding: "8px 12px",
-                                    backgroundColor: "rgba(0, 0, 0, 0.35)",
+                                    backgroundColor: "rgba(0, 0, 0, 0.38)",
                                     borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
                                     display: "flex",
                                     flexDirection: "column",
@@ -710,10 +783,10 @@ function FloatingLyricsDock() {
                                         onKeyDown={e => {
                                             if (e.key === "Enter") setReloadKey(k => k + 1);
                                         }}
-                                        placeholder="Type song & artist..."
+                                        placeholder="Search song & artist..."
                                         style={{
                                             flex: 1,
-                                            backgroundColor: "rgba(0, 0, 0, 0.45)",
+                                            backgroundColor: "rgba(0, 0, 0, 0.5)",
                                             color: "#ffffff",
                                             border: "1px solid rgba(255, 255, 255, 0.14)",
                                             borderRadius: "6px",
@@ -743,7 +816,7 @@ function FloatingLyricsDock() {
                                     value={preferredSource}
                                     onChange={e => setPreferredSource(e.target.value)}
                                     style={{
-                                        backgroundColor: "rgba(0, 0, 0, 0.45)",
+                                        backgroundColor: "rgba(0, 0, 0, 0.5)",
                                         color: "#ffffff",
                                         border: "1px solid rgba(255, 255, 255, 0.14)",
                                         borderRadius: "6px",
@@ -762,37 +835,39 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
+                        {/* Spotify-Style Live Karaoke Scroll Area */}
                         <div
                             ref={scrollBoxRef}
                             style={{
                                 position: "relative",
-                                padding: "18px 18px",
-                                height: "260px",
+                                padding: "16px 20px",
+                                height: "280px",
                                 overflowY: "auto",
                                 display: "flex",
                                 flexDirection: "column",
-                                gap: "12px",
-                                textAlign: "center",
+                                gap: "14px",
+                                textAlign: "left",
                                 scrollbarWidth: "none",
                             }}
                         >
                             {!track && !customQuery.trim() && (
-                                <div style={{ color: "rgba(255,255,255,0.55)", fontSize: "13px", margin: "auto 0" }}>
-                                    Play a track on Spotify or click <b>⌕</b> to search 12 lyrics sites.
+                                <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
+                                    Play a track on Spotify to start live synced lyrics.
                                 </div>
                             )}
 
                             {loading && (
-                                <div style={{ color: "rgba(255,255,255,0.65)", fontSize: "13px", margin: "auto 0" }}>
-                                    Fetching lyrics...
+                                <div style={{ color: "rgba(255,255,255,0.7)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
+                                    Syncing lyrics...
                                 </div>
                             )}
 
                             {!loading && syncedLines.length > 0 && (
                                 <>
-                                    <div style={{ height: "60px", flexShrink: 0 }} />
+                                    <div style={{ height: "65px", flexShrink: 0 }} />
                                     {syncedLines.map((line, idx) => {
                                         const isCurrent = idx === activeIndex;
+                                        const isNext = idx === activeIndex + 1;
                                         const isPast = idx < activeIndex;
                                         return (
                                             <div
@@ -801,33 +876,36 @@ function FloatingLyricsDock() {
                                                 onClick={() => copyLine(line.text)}
                                                 title="Click to copy line"
                                                 style={{
-                                                    fontSize: isCurrent ? "16px" : "13.5px",
-                                                    fontWeight: isCurrent ? 800 : 500,
+                                                    fontSize: isCurrent ? "19px" : isNext ? "15.5px" : "14.5px",
+                                                    fontWeight: isCurrent ? 800 : isNext ? 600 : 600,
                                                     color: isCurrent
                                                         ? "#ffffff"
                                                         : isPast
-                                                          ? "rgba(255, 255, 255, 0.38)"
-                                                          : "rgba(255, 255, 255, 0.62)",
-                                                    transform: isCurrent ? "scale(1.03)" : "scale(1)",
-                                                    textShadow: isCurrent ? "0 2px 14px rgba(255, 255, 255, 0.35)" : "none",
-                                                    transition: "all 0.22s ease",
-                                                    lineHeight: 1.45,
+                                                          ? "rgba(255, 255, 255, 0.3)"
+                                                          : isNext
+                                                            ? "rgba(255, 255, 255, 0.72)"
+                                                            : "rgba(255, 255, 255, 0.48)",
+                                                    transform: isCurrent ? "translateX(4px)" : "translateX(0)",
+                                                    textShadow: isCurrent ? "0 2px 16px rgba(255, 255, 255, 0.35)" : "none",
+                                                    transition: "all 0.24s cubic-bezier(0.22, 1, 0.36, 1)",
+                                                    lineHeight: 1.38,
                                                     cursor: "pointer",
-                                                    padding: "2px 4px",
+                                                    borderLeft: isCurrent ? "3px solid #1DB954" : "3px solid transparent",
+                                                    paddingLeft: "10px",
                                                 }}
                                             >
                                                 {line.text}
                                             </div>
                                         );
                                     })}
-                                    <div style={{ height: "60px", flexShrink: 0 }} />
+                                    <div style={{ height: "80px", flexShrink: 0 }} />
                                 </>
                             )}
 
                             {!loading && syncedLines.length === 0 && plainLyrics && (
                                 <div
                                     style={{
-                                        fontSize: "13px",
+                                        fontSize: "13.5px",
                                         whiteSpace: "pre-wrap",
                                         textAlign: "left",
                                         lineHeight: 1.55,
@@ -841,26 +919,73 @@ function FloatingLyricsDock() {
                             )}
 
                             {!loading && syncedLines.length === 0 && !plainLyrics && (track || customQuery.trim()) && (
-                                <div style={{ color: "rgba(255,255,255,0.55)", fontSize: "13px", margin: "auto 0" }}>
+                                <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
                                     No lyrics found for this track.
                                 </div>
                             )}
                         </div>
 
+                        {/* Footer with Sync Nudge Controls & Source */}
                         <div
                             style={{
-                                padding: "6px 14px",
-                                background: "rgba(0, 0, 0, 0.3)",
-                                borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+                                padding: "7px 14px",
+                                background: "rgba(0, 0, 0, 0.35)",
+                                borderTop: "1px solid rgba(255, 255, 255, 0.08)",
                                 display: "flex",
                                 justifyContent: "space-between",
                                 alignItems: "center",
                                 fontSize: "10px",
-                                color: "rgba(255, 255, 255, 0.45)",
+                                color: "rgba(255, 255, 255, 0.55)",
                             }}
                         >
-                            <span>{copiedToast ? `✓ ${copiedToast}` : "Click any line to copy"}</span>
-                            <span>{source && source !== "None" ? source : "12 Sources Ready"}</span>
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                {syncedLines.length > 0 && (
+                                    <>
+                                        <button
+                                            onClick={() => setLocalOffsetMs(o => o - 500)}
+                                            title="Delay lyrics by 0.5s"
+                                            style={{
+                                                background: "rgba(255,255,255,0.1)",
+                                                border: "none",
+                                                borderRadius: "4px",
+                                                color: "#fff",
+                                                fontSize: "9.5px",
+                                                padding: "2px 5px",
+                                                cursor: "pointer",
+                                            }}
+                                        >
+                                            -0.5s
+                                        </button>
+                                        <button
+                                            onClick={() => setLocalOffsetMs(o => o + 500)}
+                                            title="Advance lyrics by 0.5s"
+                                            style={{
+                                                background: "rgba(255,255,255,0.1)",
+                                                border: "none",
+                                                borderRadius: "4px",
+                                                color: "#fff",
+                                                fontSize: "9.5px",
+                                                padding: "2px 5px",
+                                                cursor: "pointer",
+                                            }}
+                                        >
+                                            +0.5s
+                                        </button>
+                                        {localOffsetMs !== 0 && (
+                                            <span style={{ color: "#1DB954", fontWeight: 600 }}>
+                                                {localOffsetMs > 0 ? `+${(localOffsetMs / 1000).toFixed(1)}s` : `${(localOffsetMs / 1000).toFixed(1)}s`}
+                                            </span>
+                                        )}
+                                    </>
+                                )}
+                                {copiedToast && <span style={{ color: "#1DB954", fontWeight: 600 }}>✓ {copiedToast}</span>}
+                            </div>
+
+                            <span>
+                                {source && source !== "None"
+                                    ? `${source}${isEstimatedSync ? " (Auto-Sync)" : ""}`
+                                    : "12 Sources Ready"}
+                            </span>
                         </div>
                     </div>
                 </div>
@@ -874,7 +999,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Glassmorphic floating live lyrics window with album art backdrop, progress bar, and 12 fast parallel lyrics sources.",
+    description: "Spotify-style floating live karaoke lyrics with dynamic album art backdrop, real-time line progression, and 12 sources.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
