@@ -60,6 +60,13 @@ interface ScatteredLineLayout {
     chars: ScatteredChar[];
 }
 
+interface FadingScatterEntry {
+    id: string;
+    line: LyricLine;
+    layout: ScatteredLineLayout;
+    fadedAtMs: number;
+}
+
 interface CoverPalette {
     primary: string;
     accent: string;
@@ -71,6 +78,8 @@ const DEFAULT_PALETTE: CoverPalette = {
     accent: "#f7d488",
     glow: "rgba(212, 56, 44, 0.85)",
 };
+
+const LINGER_DURATION_MS = 1150;
 
 const lyricsCache = new Map<string, LyricsResult>();
 const paletteCache = new Map<string, CoverPalette>();
@@ -202,12 +211,20 @@ function getCharAdvance(ch: string): number {
     return 14.5;
 }
 
-function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: number): ScatteredLineLayout {
+function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: number, avoidY?: number): ScatteredLineLayout {
     const rand = seededRandom((line.time || 1) + lineIndex * 9973);
     const s = Math.max(0.4, overlayScale || 1);
 
     const tilt = (rand() - 0.5) * 6;
     const chars: ScatteredChar[] = [];
+
+    const pickY = () => {
+        let candidate = 16 + rand() * 64;
+        if (typeof avoidY === "number" && Math.abs(candidate - avoidY) < 16) {
+            candidate = avoidY > 48 ? 16 + rand() * 26 : 56 + rand() * 24;
+        }
+        return candidate;
+    };
 
     if (line.isInstrumental) {
         chars.push({
@@ -222,7 +239,7 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: 
         });
         return {
             baseX: 25 + rand() * 50,
-            baseY: 20 + rand() * 58,
+            baseY: pickY(),
             tilt: 0,
             chars,
         };
@@ -275,7 +292,7 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: 
     const widthPct = Math.min(78, (cursorX / vw) * 100);
     const maxStartPct = Math.max(10, 88 - widthPct);
     const baseX = 8 + rand() * Math.max(2, maxStartPct - 8);
-    const baseY = 16 + rand() * 66;
+    const baseY = pickY();
 
     return { baseX, baseY, tilt, chars };
 }
@@ -669,6 +686,7 @@ function FloatingLyricsDock() {
     const [loading, setLoading] = useState<boolean>(false);
     const [activeIndex, setActiveIndex] = useState<number>(-1);
     const [copiedToast, setCopiedToast] = useState<string | null>(null);
+    const [fadingScatter, setFadingScatter] = useState<FadingScatterEntry | null>(null);
 
     const [pos, setPos] = useState({ x: 150, y: 46 });
     const [dragging, setDragging] = useState(false);
@@ -676,6 +694,7 @@ function FloatingLyricsDock() {
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
     const trackRef = useRef<TrackInfo | null>(null);
+    const prevActiveRef = useRef<{ line: LyricLine; layout: ScatteredLineLayout; id: string } | null>(null);
 
     const totalOffset = timeOffsetMs + localOffsetMs;
     const scaleFactor = Math.max(0.4, minimizedOverlayScale || 1);
@@ -700,10 +719,13 @@ function FloatingLyricsDock() {
             if (!live && prev) {
                 trackRef.current = null;
                 setTrack(null);
+                setFadingScatter(null);
             } else if (live) {
                 const trackChanged = !prev || prev.syncId !== live.track.syncId || prev.title !== live.track.title;
                 if (trackChanged) {
                     trackRef.current = live.track;
+                    prevActiveRef.current = null;
+                    setFadingScatter(null);
                     setCustomQuery("");
                     setLocalOffsetMs(0);
                     setTrack(live.track);
@@ -758,6 +780,8 @@ function FloatingLyricsDock() {
         setPlainLyrics(null);
         setIsEstimatedSync(false);
         setActiveIndex(-1);
+        prevActiveRef.current = null;
+        setFadingScatter(null);
 
         const searchTitle = customQuery.trim() ? customQuery.trim() : cleanTrackTitle(track!.title);
         const searchArtist = customQuery.trim() ? "" : track!.artist.split(";")[0].trim();
@@ -831,8 +855,101 @@ function FloatingLyricsDock() {
 
     const scatterLayout = useMemo(() => {
         if (!currentLine) return null;
-        return buildScatteredLayout(currentLine, activeIndex, scaleFactor);
+        return buildScatteredLayout(currentLine, activeIndex, scaleFactor, prevActiveRef.current?.layout.baseY);
     }, [currentLine, activeIndex, scaleFactor]);
+
+    // Keep previous line lingering on screen and fading out smoothly when advancing
+    useEffect(() => {
+        if (!track || !currentLine || !scatterLayout) return;
+        const currentId = `${track.syncId}-${activeIndex}`;
+        const prev = prevActiveRef.current;
+
+        if (prev && prev.id !== currentId) {
+            setFadingScatter({
+                id: prev.id,
+                line: prev.line,
+                layout: prev.layout,
+                fadedAtMs: Date.now(),
+            });
+            const timer = setTimeout(() => {
+                setFadingScatter(curr => (curr?.id === prev.id ? null : curr));
+            }, LINGER_DURATION_MS);
+            prevActiveRef.current = { line: currentLine, layout: scatterLayout, id: currentId };
+            return () => clearTimeout(timer);
+        }
+
+        prevActiveRef.current = { line: currentLine, layout: scatterLayout, id: currentId };
+    }, [track?.syncId, activeIndex, currentLine, scatterLayout]);
+
+    const renderScatteredGroup = (
+        line: LyricLine,
+        layout: ScatteredLineLayout,
+        groupKey: string,
+        isFadingOut: boolean
+    ) => (
+        <div
+            key={groupKey}
+            style={{
+                position: "absolute",
+                left: `${layout.baseX}%`,
+                top: `${layout.baseY}%`,
+                transform: `rotate(${layout.tilt}deg)`,
+                transformOrigin: "left center",
+                animation: isFadingOut
+                    ? `pmLineFadeOut ${LINGER_DURATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1) forwards`
+                    : "none",
+            }}
+        >
+            {layout.chars.map((c, idx) => {
+                if (c.isSpace) return null;
+                const isVisible = isFadingOut || elapsedMs >= c.appearTime;
+                if (!isVisible) return null;
+
+                const baseFontPx = line.isInstrumental ? 32 : c.isAccent ? 26 : 22;
+
+                return (
+                    <span
+                        key={idx}
+                        style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 0,
+                            fontFamily: "'Cinzel', 'Playfair Display', 'Georgia', serif",
+                            fontSize: `${Math.round(baseFontPx * scaleFactor)}px`,
+                            fontWeight: c.isAccent ? 800 : 600,
+                            letterSpacing: "0.03em",
+                            color: line.isInstrumental
+                                ? palette.accent
+                                : c.isAccent
+                                  ? palette.accent
+                                  : palette.primary,
+                            textShadow: line.isInstrumental
+                                ? `0 0 18px ${palette.glow}, 0 2px 10px rgba(0, 0, 0, 0.95)`
+                                : c.isAccent
+                                  ? `0 0 14px ${palette.glow}, 0 2px 8px rgba(0, 0, 0, 0.95)`
+                                  : `0 0 8px ${palette.glow}, 0 2px 6px rgba(0, 0, 0, 0.92)`,
+                            userSelect: "none",
+                            whiteSpace: "pre",
+                            "--tx": `${c.xOffset}px`,
+                            "--ty": `${c.yOffset}px`,
+                            "--rot": `${c.rotate}deg`,
+                            "--sc": c.scale,
+                            transform: isFadingOut
+                                ? `translate(${c.xOffset}px, ${c.yOffset}px) rotate(${c.rotate}deg) scale(${c.scale})`
+                                : undefined,
+                            animation: isFadingOut
+                                ? "none"
+                                : line.isInstrumental
+                                  ? "pmLetterSnap 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.32s infinite"
+                                  : "pmLetterSnap 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards",
+                        } as React.CSSProperties}
+                    >
+                        {c.char}
+                    </span>
+                );
+            })}
+        </div>
+    );
 
     return (
         <>
@@ -858,12 +975,28 @@ function FloatingLyricsDock() {
                         transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--sc));
                     }
                 }
+                @keyframes pmLineFadeOut {
+                    0% {
+                        opacity: 1;
+                        filter: blur(0px);
+                        margin-top: 0px;
+                    }
+                    45% {
+                        opacity: 0.88;
+                        filter: blur(0px);
+                        margin-top: -3px;
+                    }
+                    100% {
+                        opacity: 0;
+                        filter: blur(4px);
+                        margin-top: -12px;
+                    }
+                }
             `}</style>
 
             {/* Limbus / LoR-inspired Kinetic Typography Overlay when minimized */}
-            {!isOpen && minimizedScatterOverlay && track && scatterLayout && currentLine && (
+            {!isOpen && minimizedScatterOverlay && track && (
                 <div
-                    key={`${track.syncId}-${activeIndex}`}
                     style={{
                         position: "fixed",
                         inset: 0,
@@ -872,59 +1005,21 @@ function FloatingLyricsDock() {
                         overflow: "hidden",
                     }}
                 >
-                    <div
-                        style={{
-                            position: "absolute",
-                            left: `${scatterLayout.baseX}%`,
-                            top: `${scatterLayout.baseY}%`,
-                            transform: `rotate(${scatterLayout.tilt}deg)`,
-                            transformOrigin: "left center",
-                        }}
-                    >
-                        {scatterLayout.chars.map((c, idx) => {
-                            if (c.isSpace) return null;
-                            const isVisible = elapsedMs >= c.appearTime;
-                            if (!isVisible) return null;
-
-                            const baseFontPx = currentLine.isInstrumental ? 32 : c.isAccent ? 26 : 22;
-
-                            return (
-                                <span
-                                    key={idx}
-                                    style={{
-                                        position: "absolute",
-                                        left: 0,
-                                        top: 0,
-                                        fontFamily: "'Cinzel', 'Playfair Display', 'Georgia', serif",
-                                        fontSize: `${Math.round(baseFontPx * scaleFactor)}px`,
-                                        fontWeight: c.isAccent ? 800 : 600,
-                                        letterSpacing: "0.03em",
-                                        color: currentLine.isInstrumental
-                                            ? palette.accent
-                                            : c.isAccent
-                                              ? palette.accent
-                                              : palette.primary,
-                                        textShadow: currentLine.isInstrumental
-                                            ? `0 0 18px ${palette.glow}, 0 2px 10px rgba(0, 0, 0, 0.95)`
-                                            : c.isAccent
-                                              ? `0 0 14px ${palette.glow}, 0 2px 8px rgba(0, 0, 0, 0.95)`
-                                              : `0 0 8px ${palette.glow}, 0 2px 6px rgba(0, 0, 0, 0.92)`,
-                                        userSelect: "none",
-                                        whiteSpace: "pre",
-                                        "--tx": `${c.xOffset}px`,
-                                        "--ty": `${c.yOffset}px`,
-                                        "--rot": `${c.rotate}deg`,
-                                        "--sc": c.scale,
-                                        animation: currentLine.isInstrumental
-                                            ? "pmLetterSnap 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.32s infinite"
-                                            : "pmLetterSnap 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards",
-                                    } as React.CSSProperties}
-                                >
-                                    {c.char}
-                                </span>
-                            );
-                        })}
-                    </div>
+                    {fadingScatter &&
+                        renderScatteredGroup(
+                            fadingScatter.line,
+                            fadingScatter.layout,
+                            `fading-${fadingScatter.id}`,
+                            true
+                        )}
+                    {scatterLayout &&
+                        currentLine &&
+                        renderScatteredGroup(
+                            currentLine,
+                            scatterLayout,
+                            `active-${track.syncId}-${activeIndex}`,
+                            false
+                        )}
                 </div>
             )}
 
@@ -1534,24 +1629,22 @@ export default definePlugin({
             ReactDOMClientLazy?.createRoot;
 
         if (typeof createRootFn === "function") {
-            root = createRootFn(container);
-            root.render(<FloatingLyricsDock />);
-        } else if (typeof anyCommon.ReactDOM?.render === "function") {
-            anyCommon.ReactDOM.render(<FloatingLyricsDock />, container);
-        } else {
-            throw new Error("Could not locate React createRoot or render in Discord");
-        }
-    },
-
-    stop() {
-        const anyCommon = WebpackCommon as any;
-        if (root) {
-            root.unmount();
-            root = null;
-        } else if (container && typeof anyCommon.ReactDOM?.unmountComponentAtNode === "function") {
-            anyCommon.ReactDOM.unmountComponentAtNode(container);
-        }
-        container?.remove();
-        container = null;
-    },
-});
+root = createRootFn(container);
+root.render();
+} else if (typeof anyCommon.ReactDOM?.render === "function") {
+anyCommon.ReactDOM.render(, container);
+} else {
+throw new Error("Could not locate React createRoot or render in Discord");
+}
+},
+stop() {
+const anyCommon = WebpackCommon as any;
+if (root) {
+root.unmount();
+root = null;
+} else if (container && typeof anyCommon.ReactDOM?.unmountComponentAtNode === "function") {
+anyCommon.ReactDOM.unmountComponentAtNode(container);
+}
+container?.remove();
+container = null;
+},});
