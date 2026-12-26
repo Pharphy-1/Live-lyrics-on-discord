@@ -8,6 +8,8 @@ export interface NativeLyricsResult {
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+let cachedSpotifyToken: { token: string; expiresAt: number; cookie: string } | null = null;
+
 function makeUrl(host: string, pathParts: string[], query?: Record<string, string>, protocol = "https"): string {
     const u = new URL(`${protocol}://${host}`);
     u.pathname = "/" + pathParts.map(p => p.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
@@ -119,6 +121,96 @@ function firstValid(promises: Promise<NativeLyricsResult | null>[]): Promise<Nat
             });
         }
     });
+}
+
+function msToLrcTag(ms: number): string {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    const millis = Math.max(0, Math.floor(ms % 1000));
+    return `[${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}]`;
+}
+
+// 0. Spotify Official Color-Lyrics API (via sp_dc cookie)
+async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
+    const cleanCookie = spDc.trim().replace(/^sp_dc=/i, "");
+    if (!cleanCookie) return null;
+
+    if (cachedSpotifyToken && cachedSpotifyToken.cookie === cleanCookie && Date.now() < cachedSpotifyToken.expiresAt - 30000) {
+        return cachedSpotifyToken.token;
+    }
+
+    const tokenUrl = makeUrl("spotify.com", ["get_access_token"], {
+        reason: "transport",
+        productType: "web_player",
+    });
+
+    const raw = await electronGet(tokenUrl, {
+        Cookie: `sp_dc=${cleanCookie}`,
+        "App-Platform": "WebPlayer",
+        Accept: "application/json",
+    });
+    if (!raw) return null;
+
+    try {
+        const data = JSON.parse(raw);
+        if (data?.accessToken && !data?.isAnonymous) {
+            cachedSpotifyToken = {
+                token: data.accessToken,
+                expiresAt: data.accessTokenExpirationTimestampMs || Date.now() + 1800000,
+                cookie: cleanCookie,
+            };
+            return data.accessToken;
+        }
+    } catch {}
+    return null;
+}
+
+async function fromSpotify(trackId: string, spDc: string): Promise<NativeLyricsResult | null> {
+    if (!trackId || !spDc || !/^[a-zA-Z0-9]{22}$/.test(trackId)) return null;
+
+    const token = await getSpotifyAccessToken(spDc);
+    if (!token) return null;
+
+    const lyricsUrl = makeUrl("spotify.com", ["color-lyrics", "v2", "track", trackId], {
+        format: "json",
+        vocalRemoval: "false",
+        market: "from_token",
+    });
+
+    const raw = await electronGet(lyricsUrl, {
+        Authorization: `Bearer ${token}`,
+        "App-Platform": "WebPlayer",
+        Accept: "application/json",
+    });
+    if (!raw) return null;
+
+    try {
+        const json = JSON.parse(raw);
+        const lines = json?.lyrics?.lines;
+        if (!Array.isArray(lines) || lines.length === 0) return null;
+
+        const isSynced = json?.lyrics?.syncType === "LINE_SYNCED";
+        const plainLines: string[] = [];
+        const lrcLines: string[] = [];
+
+        for (const line of lines) {
+            const words = (line.words || "").trim();
+            if (!words || words === "♪") continue;
+            plainLines.push(words);
+            if (isSynced && line.startTimeMs !== undefined) {
+                lrcLines.push(`${msToLrcTag(Number(line.startTimeMs))}${words}`);
+            }
+        }
+
+        if (lrcLines.length > 0) {
+            return { syncedLrc: lrcLines.join("\n"), plain: plainLines.join("\n"), source: "Spotify (Official)" };
+        }
+        if (plainLines.length > 0) {
+            return { syncedLrc: null, plain: plainLines.join("\n"), source: "Spotify (Unsynced)" };
+        }
+    } catch {}
+    return null;
 }
 
 async function fromNetease(title: string, artist: string): Promise<NativeLyricsResult | null> {
@@ -340,9 +432,12 @@ export async function searchNativeLyrics(
     _: IpcMainInvokeEvent,
     title: string,
     artist: string,
-    preferredSource: string
+    preferredSource: string,
+    spotifyTrackId = "",
+    spotifySpDc = ""
 ): Promise<NativeLyricsResult> {
     const providers: Record<string, () => Promise<NativeLyricsResult | null>> = {
+        spotify: () => fromSpotify(spotifyTrackId, spotifySpDc),
         netease: () => fromNetease(title, artist),
         qqmusic: () => fromQQMusic(title, artist),
         kugou: () => fromKugou(title, artist),
@@ -361,6 +456,12 @@ export async function searchNativeLyrics(
         } catch {
             return { syncedLrc: null, plain: null, source: `Error (${preferredSource})` };
         }
+    }
+
+    // Check Official Spotify first if sp_dc cookie is configured
+    if (spotifyTrackId && spotifySpDc) {
+        const spHit = await fromSpotify(spotifyTrackId, spotifySpDc);
+        if (spHit) return spHit;
     }
 
     const syncedHit = await firstValid([
