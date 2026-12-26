@@ -1,33 +1,45 @@
-import { IpcMainInvokeEvent, net } from "electron";
+import { IpcMainInvokeEvent } from "electron";
 
-export interface NativeLyricsResult {
+interface NativeLyricsResponse {
     syncedLrc: string | null;
     plain: string | null;
     source: string;
 }
 
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-let cachedSpotifyToken: { token: string; expiresAt: number; cookie: string } | null = null;
-
-function makeUrl(origin: string, pathParts: string[], query?: Record<string, string>): string {
-    const u = new URL(origin);
-    u.pathname = "/" + pathParts.map(p => p.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
-    if (query) {
-        for (const [k, v] of Object.entries(query)) {
-            u.searchParams.set(k, v);
-        }
-    }
-    return u.toString();
-}
-
-async function electronGet(url: string, headers: Record<string, string> = {}, timeoutMs = 1800): Promise<string | null> {
+async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4000): Promise<any> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const res = await net.fetch(url, {
-            headers: { "User-Agent": UA, ...headers },
+        const res = await fetch(url, {
+            ...init,
             signal: controller.signal,
+            headers: {
+                "User-Agent": USER_AGENT,
+                ...(init?.headers || {}),
+            },
+        });
+        if (!res.ok) return null;
+        return await res.json();
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function fetchText(url: string, init?: RequestInit, timeoutMs = 4000): Promise<string | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetch(url, {
+            ...init,
+            signal: controller.signal,
+            headers: {
+                "User-Agent": USER_AGENT,
+                ...(init?.headers || {}),
+            },
         });
         if (!res.ok) return null;
         return await res.text();
@@ -38,462 +50,257 @@ async function electronGet(url: string, headers: Record<string, string> = {}, ti
     }
 }
 
-async function getSpotifyAccessToken(spDc: string): Promise<string | null> {
-    const cleanCookie = spDc.trim().replace(/^sp_dc=/i, "");
-    if (!cleanCookie) return null;
+async function fetchSpotifyOfficial(trackId: string, spDc: string): Promise<NativeLyricsResponse | null> {
+    if (!trackId || !spDc.trim()) return null;
 
-    if (cachedSpotifyToken && cachedSpotifyToken.cookie === cleanCookie && Date.now() < cachedSpotifyToken.expiresAt - 30000) {
-        return cachedSpotifyToken.token;
+    const tokenData = await fetchJson(
+        "https://spotify.com",
+        {
+            headers: {
+                Cookie: `sp_dc=${spDc.trim()}`,
+                "App-Platform": "WebPlayer",
+            },
+        },
+        4500
+    );
+
+    const accessToken = tokenData?.accessToken;
+    if (!accessToken) return null;
+
+    const lyricsData = await fetchJson(
+        `https://spotify.com{encodeURIComponent(trackId)}?format=json&vocalRemoval=false&market=from_token`,
+        {
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "App-Platform": "WebPlayer",
+            },
+        },
+        4500
+    );
+
+    const lines = lyricsData?.lyrics?.lines;
+    if (!Array.isArray(lines) || lines.length === 0) return null;
+
+    const lrcLines: string[] = [];
+    const plainLines: string[] = [];
+
+    for (const line of lines) {
+        const ms = Number(line.startTimeMs);
+        const words = (line.words || "").trim();
+        if (!words) continue;
+
+        plainLines.push(words);
+        if (!Number.isNaN(ms) && ms >= 0) {
+            const mins = Math.floor(ms / 60000);
+            const secs = Math.floor((ms % 60000) / 1000);
+            const millis = Math.floor(ms % 1000);
+            lrcLines.push(`[${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}]${words}`);
+        }
     }
 
-    const tokenUrl = makeUrl("https://spotify.com", ["get_access_token"], {
-        reason: "transport",
-        productType: "web_player",
-    });
+    if (lrcLines.length === 0 && plainLines.length === 0) return null;
+    return {
+        syncedLrc: lrcLines.length > 0 ? lrcLines.join("\n") : null,
+        plain: plainLines.join("\n"),
+        source: "Spotify (Official)",
+    };
+}
 
-    const raw = await electronGet(tokenUrl, {
-        Cookie: `sp_dc=${cleanCookie}`,
-        "App-Platform": "WebPlayer",
-        Accept: "application/json",
-    });
-    if (!raw) return null;
+async function fetchLrclib(title: string, artist: string): Promise<NativeLyricsResponse | null> {
+    const q = `${title} ${artist}`.trim();
+    const list = await fetchJson(`https://lrclib.net{encodeURIComponent(q)}`, undefined, 4000);
+    if (!Array.isArray(list) || list.length === 0) return null;
 
-    try {
-        const data = JSON.parse(raw);
-        if (data?.accessToken && !data?.isAnonymous) {
-            cachedSpotifyToken = {
-                token: data.accessToken,
-                expiresAt: data.accessTokenExpirationTimestampMs || Date.now() + 1800000,
-                cookie: cleanCookie,
-            };
-            return data.accessToken;
-        }
-    } catch {}
+    const syncedMatch = list.find((item: any) => !item.instrumental && typeof item.syncedLyrics === "string" && item.syncedLyrics.trim().length > 0);
+    if (syncedMatch) {
+        return {
+            syncedLrc: syncedMatch.syncedLyrics,
+            plain: syncedMatch.plainLyrics || null,
+            source: artist ? "LRCLIB (Synced)" : "LRCLIB (Title Match)",
+        };
+    }
+
+    const plainMatch = list.find((item: any) => !item.instrumental && typeof item.plainLyrics === "string" && item.plainLyrics.trim().length > 0);
+    if (plainMatch) {
+        return {
+            syncedLrc: null,
+            plain: plainMatch.plainLyrics,
+            source: artist ? "LRCLIB" : "LRCLIB (Title Match)",
+        };
+    }
+
     return null;
 }
 
-function decodeHtml(str: string): string {
-    return str
-        .replace(/<br\s*\/?>/gi, "\n")
-        .replace(/<\/p>/gi, "\n\n")
-        .replace(/<[^>]+>/g, "")
-        .replace(/&amp;/g, "&")
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;|&#x27;|&apos;/g, "'")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&nbsp;/g, " ")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
-}
+async function fetchNetease(title: string, artist: string): Promise<NativeLyricsResponse | null> {
+    const query = `${title} ${artist}`.trim();
+    const search = await fetchJson(
+        `https://163.com{encodeURIComponent(query)}&type=1&offset=0&total=true&limit=5`,
+        {
+            headers: {
+                Referer: "https://163.com",
+            },
+        },
+        4000
+    );
 
-function cleanGeniusText(raw: string): string {
-    let text = raw
-        .replace(/^\d+\s*Contributors?[\s\S]*?(?=\[|Lyrics\b)/i, "")
-        .replace(/^.*?\bLyrics\s*\n+/i, "")
-        .replace(/See .*? LiveGet tickets as low as \$\d+/gi, "")
-        .replace(/You might also like/gi, "")
-        .replace(/\d*Embed$/i, "")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
+    const songs = search?.result?.songs;
+    if (!Array.isArray(songs) || songs.length === 0) return null;
 
-    const firstBracket = text.indexOf("[");
-    if (firstBracket > 0 && firstBracket < 250) {
-        const before = text.slice(0, firstBracket);
-        if (/Contributors|Translations|Español|Português|Français|Deutsch|Русский|日本語/i.test(before)) {
-            text = text.slice(firstBracket).trim();
-        }
-    }
-    return text;
-}
+    for (const song of songs.slice(0, 3)) {
+        const lrcData = await fetchJson(
+            `https://163.com{song.id}&lv=1&kv=1&tv=-1`,
+            {
+                headers: {
+                    Referer: "https://163.com",
+                },
+            },
+            3500
+        );
 
-function extractBalancedDiv(html: string, startIndex: number): string {
-    let depth = 0;
-    const tagRegex = /<\/?div\b[^>]*>/gi;
-    tagRegex.lastIndex = startIndex;
-
-    let match: RegExpExecArray | null;
-    let contentStart = -1;
-
-    while ((match = tagRegex.exec(html)) !== null) {
-        const isClosing = match[0].startsWith("</");
-        if (!isClosing) {
-            if (depth === 0) contentStart = tagRegex.lastIndex;
-            depth++;
-        } else {
-            depth--;
-            if (depth === 0 && contentStart !== -1) {
-                return html.slice(contentStart, match.index);
-            }
-        }
-    }
-    return "";
-}
-
-function slugifyAZ(str: string): string {
-    return str.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function firstValid(promises: Promise<NativeLyricsResult | null>[]): Promise<NativeLyricsResult | null> {
-    return new Promise(resolve => {
-        let pending = promises.length;
-        if (pending === 0) return resolve(null);
-
-        for (const p of promises) {
-            p.then(res => {
-                if (res && (res.syncedLrc || (res.plain && res.plain.length > 20))) {
-                    resolve(res);
-                } else if (--pending === 0) {
-                    resolve(null);
-                }
-            }).catch(() => {
-                if (--pending === 0) resolve(null);
-            });
-        }
-    });
-}
-
-function msToLrcTag(ms: number): string {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    const millis = Math.max(0, Math.floor(ms % 1000));
-    return `[${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}]`;
-}
-
-function msToWordTag(ms: number): string {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    const millis = Math.max(0, Math.floor(ms % 1000));
-    return `<${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}>`;
-}
-
-function parseNeteaseYrc(yrc: string): string | null {
-    const enhancedLines: string[] = [];
-    for (const line of yrc.split(/\r?\n/)) {
-        const lineMatch = line.match(/^\[(\d+),(\d+)\](.*)$/);
-        if (!lineMatch) continue;
-        const lineStart = parseInt(lineMatch[1], 10);
-        const rest = lineMatch[3];
-        const wordRegex = /\((\d+),(\d+),\d+\)([^(]+)/g;
-        const parts: string[] = [];
-        let wm: RegExpExecArray | null;
-        while ((wm = wordRegex.exec(rest)) !== null) {
-            const wTime = parseInt(wm[1], 10);
-            const wText = wm[3];
-            if (wText.trim()) {
-                parts.push(`${msToWordTag(wTime)}${wText.trim()}`);
-            }
-        }
-        if (parts.length > 0) {
-            enhancedLines.push(`${msToLrcTag(lineStart)}${parts.join(" ")}`);
-        }
-    }
-    return enhancedLines.length > 0 ? enhancedLines.join("\n") : null;
-}
-
-async function fromSpotify(trackId: string, spDc: string): Promise<NativeLyricsResult | null> {
-    if (!trackId || !spDc || !/^[a-zA-Z0-9]{22}$/.test(trackId)) return null;
-
-    const token = await getSpotifyAccessToken(spDc);
-    if (!token) return null;
-
-    const lyricsUrl = makeUrl("https://spotify.com", ["color-lyrics", "v2", "track", trackId], {
-        format: "json",
-        vocalRemoval: "false",
-        market: "from_token",
-    });
-
-    const raw = await electronGet(lyricsUrl, {
-        Authorization: `Bearer ${token}`,
-        "App-Platform": "WebPlayer",
-        Accept: "application/json",
-    });
-    if (!raw) return null;
-
-    try {
-        const json = JSON.parse(raw);
-        const lines = json?.lyrics?.lines;
-        if (!Array.isArray(lines) || lines.length === 0) return null;
-
-        const isSynced = json?.lyrics?.syncType === "LINE_SYNCED";
-        const plainLines: string[] = [];
-        const lrcLines: string[] = [];
-
-        for (const line of lines) {
-            const words = (line.words || "").trim();
-            if (!words || words === "♪") continue;
-            plainLines.push(words);
-            if (isSynced && line.startTimeMs !== undefined) {
-                lrcLines.push(`${msToLrcTag(Number(line.startTimeMs))}${words}`);
-            }
-        }
-
-        if (lrcLines.length > 0) {
-            return { syncedLrc: lrcLines.join("\n"), plain: plainLines.join("\n"), source: "Spotify (Official)" };
-        }
-        if (plainLines.length > 0) {
-            return { syncedLrc: null, plain: plainLines.join("\n"), source: "Spotify (Unsynced)" };
-        }
-    } catch {}
-    return null;
-}
-
-async function fromNetease(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://163.com", ["api", "search", "get", "web"], {
-        csrf_token: "",
-        s: `${title} ${artist}`.trim(),
-        type: "1",
-        offset: "0",
-        total: "true",
-        limit: "3",
-    });
-    const rawSearch = await electronGet(searchUrl, { Referer: "https://163.com" });
-    if (!rawSearch) return null;
-
-    const songId = JSON.parse(rawSearch)?.result?.songs?.[0]?.id;
-    if (!songId) return null;
-
-    const lyricUrl = makeUrl("https://163.com", ["api", "song", "lyric"], {
-        id: String(songId),
-        lv: "1",
-        kv: "1",
-        tv: "-1",
-        yv: "1",
-    });
-    const rawLyric = await electronGet(lyricUrl, { Referer: "https://163.com" });
-    if (!rawLyric) return null;
-
-    const parsedJson = JSON.parse(rawLyric);
-    const yrc = parsedJson?.yrc?.lyric;
-    if (yrc) {
-        const wordSynced = parseNeteaseYrc(yrc);
-        if (wordSynced) {
+        const rawLrc: string | undefined = lrcData?.lrc?.lyric;
+        if (rawLrc && /\[\d{1,3}:\d{2}/.test(rawLrc)) {
+            const plain = rawLrc.replace(/\[[^\]]+\]/g, "").trim();
             return {
-                syncedLrc: wordSynced,
-                plain: wordSynced.replace(/\[[^\]]+\]|<[^>]+>/g, "").trim(),
-                source: artist ? "NetEase (Word-Synced)" : "NetEase (Word Title Match)",
+                syncedLrc: rawLrc,
+                plain: plain || null,
+                source: artist ? "NetEase (Synced)" : "NetEase (Title Match)",
             };
         }
     }
 
-    const lrc = parsedJson?.lrc?.lyric;
-    if (!lrc) return null;
-    return {
-        syncedLrc: lrc,
-        plain: lrc.replace(/\[[^\]]+\]/g, "").trim(),
-        source: artist ? "NetEase Music (Synced)" : "NetEase (Title Match)",
-    };
+    return null;
 }
 
-async function fromQQMusic(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://qq.com", ["soso", "fcgi-bin", "client_search_cp"], {
-        p: "1",
-        n: "3",
-        w: `${title} ${artist}`.trim(),
-        format: "json",
-    });
-    const rawSearch = await electronGet(searchUrl, { Referer: "https://qq.com" });
-    if (!rawSearch) return null;
+async function fetchKugou(title: string, artist: string): Promise<NativeLyricsResponse | null> {
+    const keyword = `${title} ${artist}`.trim();
+    const search = await fetchJson(
+        `http://kugou.com{encodeURIComponent(keyword)}&duration=&hash=`,
+        undefined,
+        3500
+    );
 
-    const songmid = JSON.parse(rawSearch)?.data?.song?.list?.[0]?.songmid;
-    if (!songmid) return null;
+    const candidates = search?.candidates;
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
 
-    const lyricUrl = makeUrl("https://qq.com", ["lyric", "fcgi-bin", "fcg_query_lyric_new.fcg"], {
-        songmid: String(songmid),
-        format: "json",
-        nobase64: "1",
-    });
-    const rawLyric = await electronGet(lyricUrl, { Referer: "https://qq.com" });
-    if (!rawLyric) return null;
+    const top = candidates[0];
+    const dl = await fetchJson(
+        `http://kugou.com{top.id}&accesskey=${top.accesskey}&fmt=lrc&charset=utf8`,
+        undefined,
+        3500
+    );
 
-    const lrc = JSON.parse(rawLyric)?.lyric;
-    if (!lrc) return null;
-    return {
-        syncedLrc: lrc,
-        plain: lrc.replace(/\[[^\]]+\]/g, "").trim(),
-        source: artist ? "QQ Music (Synced)" : "QQ Music (Title Match)",
-    };
+    if (!dl?.content) return null;
+    try {
+        const decoded = Buffer.from(dl.content, "base64").toString("utf8");
+        if (/\[\d{1,3}:\d{2}/.test(decoded)) {
+            return {
+                syncedLrc: decoded,
+                plain: decoded.replace(/\[[^\]]+\]/g, "").trim() || null,
+                source: artist ? "Kugou (Synced)" : "Kugou (Title Match)",
+            };
+        }
+    } catch {}
+
+    return null;
 }
 
-async function fromKugou(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("http://kugou.com", ["search"], {
-        ver: "1",
-        man: "yes",
-        client: "pc",
-        keyword: artist ? `${artist} - ${title}` : title,
-    });
-    const rawSearch = await electronGet(searchUrl);
-    if (!rawSearch) return null;
+async function fetchGenius(title: string, artist: string): Promise<NativeLyricsResponse | null> {
+    const q = `${title} ${artist}`.trim();
+    const search = await fetchJson(`https://genius.com{encodeURIComponent(q)}`, undefined, 4000);
+    const sections = search?.response?.sections;
+    if (!Array.isArray(sections)) return null;
 
-    const candidate = JSON.parse(rawSearch)?.candidates?.[0];
-    if (!candidate?.id || !candidate?.accesskey) return null;
-
-    const dlUrl = makeUrl("http://kugou.com", ["download"], {
-        ver: "1",
-        client: "pc",
-        id: String(candidate.id),
-        accesskey: String(candidate.accesskey),
-        fmt: "lrc",
-        charset: "utf8",
-    });
-    const rawDl = await electronGet(dlUrl);
-    if (!rawDl) return null;
-
-    const content = JSON.parse(rawDl)?.content;
-    if (!content) return null;
-
-    const decoded = Buffer.from(content, "base64").toString("utf-8");
-    return {
-        syncedLrc: decoded,
-        plain: decoded.replace(/\[[^\]]+\]/g, "").trim(),
-        source: artist ? "Kugou (Synced)" : "Kugou (Title Match)",
-    };
-}
-
-async function fromGenius(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://genius.com", ["api", "search", "multi"], { q: `${title} ${artist}`.trim() });
-    const rawSearch = await electronGet(searchUrl);
-    if (!rawSearch) return null;
-
-    const sections = JSON.parse(rawSearch)?.response?.sections || [];
     let songUrl: string | null = null;
     for (const sec of sections) {
-        if (sec.type === "song" && sec.hits?.[0]?.result?.url) {
-            songUrl = sec.hits[0].result.url;
+        if (sec.type === "song" && Array.isArray(sec.hits) && sec.hits.length > 0) {
+            songUrl = sec.hits[0]?.result?.url || null;
             break;
         }
     }
     if (!songUrl) return null;
 
-    const html = await electronGet(songUrl);
+    const html = await fetchText(songUrl, undefined, 4500);
     if (!html) return null;
 
-    const cleanedHtml = html.replace(/<div[^>]*class="[^"]*LyricsHeader[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/gi, "");
-
-    const blocks: string[] = [];
-    const containerRegex = /<div[^>]*data-lyrics-container="true"[^>]*>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = containerRegex.exec(cleanedHtml)) !== null) {
-        const inner = extractBalancedDiv(cleanedHtml, m.index);
-        if (inner) {
-            const decoded = decodeHtml(inner);
-            if (decoded) blocks.push(decoded);
-        }
+    const containerRegex = /data-lyrics-container="true"[^>]*>([\s\S]*?)<\/div>/gi;
+    const chunks: string[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = containerRegex.exec(html)) !== null) {
+        const text = match[1]
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<[^>]+>/g, "")
+            .replace(/&amp;/g, "&")
+            .replace(/&quot;/g, '"')
+            .replace(/&#x27;/g, "'")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .trim();
+        if (text) chunks.push(text);
     }
 
-    const text = cleanGeniusText(blocks.join("\n\n"));
-    return text ? { syncedLrc: null, plain: text, source: artist ? "Genius.com" : "Genius (Title Match)" } : null;
-}
-
-async function fromMusixmatch(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    const searchUrl = makeUrl("https://musixmatch.com", ["search", `${title} ${artist}`.trim()]);
-    const searchHtml = await electronGet(searchUrl);
-    if (!searchHtml) return null;
-
-    const linkMatch = searchHtml.match(/href="(\/lyrics\/[^"]+)"/i);
-    if (!linkMatch) return null;
-
-    const pageHtml = await electronGet(makeUrl("https://musixmatch.com", [linkMatch[1]]));
-    if (!pageHtml) return null;
-
-    const nextDataMatch = pageHtml.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
-    if (nextDataMatch) {
-        try {
-            const json = JSON.parse(nextDataMatch[1]);
-            const body = json?.props?.pageProps?.data?.trackInfo?.data?.lyrics?.body;
-            if (body) {
-                return {
-                    syncedLrc: null,
-                    plain: body.trim(),
-                    source: artist ? "Musixmatch" : "Musixmatch (Title Match)",
-                };
-            }
-        } catch {}
-    }
-
-    const spanMatches = [...pageHtml.matchAll(/<span class="lyrics__content__ok">([\s\S]*?)<\/span>/gi)];
-    if (spanMatches.length > 0) {
-        return {
-            syncedLrc: null,
-            plain: spanMatches.map(m => decodeHtml(m[1])).join("\n"),
-            source: artist ? "Musixmatch" : "Musixmatch (Title Match)",
-        };
-    }
-    return null;
-}
-
-async function fromAZLyrics(title: string, artist: string): Promise<NativeLyricsResult | null> {
-    if (!artist) return null;
-    const artistSlug = slugifyAZ(artist.replace(/^the\s+/i, ""));
-    const titleSlug = slugifyAZ(title);
-    if (!artistSlug || !titleSlug) return null;
-
-    const html = await electronGet(makeUrl("https://azlyrics.com", ["lyrics", artistSlug, `${titleSlug}.html`]));
-    if (!html) return null;
-
-    const marker = html.indexOf("Usage of azlyrics.com content");
-    if (marker === -1) return null;
-    const divStart = html.lastIndexOf("<div", marker);
-    if (divStart === -1) return null;
-
-    const inner = extractBalancedDiv(html, divStart);
-    const text = decodeHtml(inner);
-    return text.length > 40 ? { syncedLrc: null, plain: text, source: "AZLyrics" } : null;
+    if (chunks.length === 0) return null;
+    return {
+        syncedLrc: null,
+        plain: chunks.join("\n\n"),
+        source: artist ? "Genius" : "Genius (Title Match)",
+    };
 }
 
 export async function searchNativeLyrics(
     _: IpcMainInvokeEvent,
     title: string,
     artist: string,
-    preferredSource: string,
-    spotifyTrackId = "",
-    spotifySpDc = ""
-): Promise<NativeLyricsResult> {
-    const providers: Record<string, () => Promise<NativeLyricsResult | null>> = {
-        spotify: () => fromSpotify(spotifyTrackId, spotifySpDc),
-        netease: () => fromNetease(title, artist),
-        qqmusic: () => fromQQMusic(title, artist),
-        kugou: () => fromKugou(title, artist),
-        genius: () => fromGenius(title, artist),
-        musixmatch: () => fromMusixmatch(title, artist),
-        azlyrics: () => fromAZLyrics(title, artist),
-    };
-
-    if (preferredSource !== "auto" && providers[preferredSource]) {
-        try {
-            const res = await providers[preferredSource]();
-            return res || { syncedLrc: null, plain: null, source: `None (${preferredSource})` };
-        } catch {
-            return { syncedLrc: null, plain: null, source: `Error (${preferredSource})` };
-        }
+    source: string,
+    spotifyTrackId: string,
+    spotifySpDc: string
+): Promise<NativeLyricsResponse | null> {
+    if (source === "spotify") {
+        return await fetchSpotifyOfficial(spotifyTrackId, spotifySpDc);
+    }
+    if (source === "lrclib") {
+        return (await fetchLrclib(title, artist)) || (artist ? await fetchLrclib(title, "") : null);
+    }
+    if (source === "netease") {
+        return (await fetchNetease(title, artist)) || (artist ? await fetchNetease(title, "") : null);
+    }
+    if (source === "kugou") {
+        return (await fetchKugou(title, artist)) || (artist ? await fetchKugou(title, "") : null);
+    }
+    if (source === "genius") {
+        return (await fetchGenius(title, artist)) || (artist ? await fetchGenius(title, "") : null);
     }
 
-    const syncedPool: Promise<NativeLyricsResult | null>[] = [
-        fromNetease(title, artist),
-        fromQQMusic(title, artist),
-        fromKugou(title, artist),
+    // Auto mode: run all synced sources in parallel first (including title-only for covers)
+    const syncedTasks: Promise<NativeLyricsResponse | null>[] = [
+        fetchLrclib(title, artist),
+        fetchNetease(title, artist),
+        fetchKugou(title, artist),
     ];
-    if (spotifyTrackId && spotifySpDc) {
-        syncedPool.push(fromSpotify(spotifyTrackId, spotifySpDc));
-    }
-    if (artist) {
-        syncedPool.push(fromNetease(title, ""), fromQQMusic(title, ""), fromKugou(title, ""));
-    }
-    const syncedHit = await firstValid(syncedPool);
-    if (syncedHit) return syncedHit;
 
-    const plainPool: Promise<NativeLyricsResult | null>[] = [
-        fromGenius(title, artist),
-        fromMusixmatch(title, artist),
-        fromAZLyrics(title, artist),
-    ];
     if (artist) {
-        plainPool.push(fromGenius(title, ""), fromMusixmatch(title, ""));
+        syncedTasks.push(fetchLrclib(title, ""));
+        syncedTasks.push(fetchNetease(title, ""));
     }
-    const plainHit = await firstValid(plainPool);
-    if (plainHit) return plainHit;
 
-    return { syncedLrc: null, plain: null, source: "None" };
+    if (spotifyTrackId && spotifySpDc.trim()) {
+        syncedTasks.unshift(fetchSpotifyOfficial(spotifyTrackId, spotifySpDc));
+    }
+
+    const syncedResults = await Promise.all(syncedTasks);
+
+    // Pick highest priority real synced result
+    for (const res of syncedResults) {
+        if (res?.syncedLrc) return res;
+    }
+
+    // Fallback to plain lyrics if no synced lyrics exist anywhere
+    for (const res of syncedResults) {
+        if (res?.plain) return res;
+    }
+
+    const geniusRes = (await fetchGenius(title, artist)) || (artist ? await fetchGenius(title, "") : null);
+    if (geniusRes) return geniusRes;
+
+    return null;
 }
