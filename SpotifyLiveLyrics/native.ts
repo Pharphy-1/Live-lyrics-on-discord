@@ -19,7 +19,7 @@ function makeUrl(host: string, pathParts: string[], query?: Record<string, strin
     return u.toString();
 }
 
-async function electronGet(url: string, headers: Record<string, string> = {}, timeoutMs = 3500): Promise<string | null> {
+async function electronGet(url: string, headers: Record<string, string> = {}, timeoutMs = 4500): Promise<string | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -51,6 +51,52 @@ function decodeHtml(str: string): string {
         .trim();
 }
 
+function cleanGeniusText(raw: string): string {
+    let text = raw
+        // Remove Genius "175 ContributorsTranslations..." header up to the first [Section] or "Lyrics"
+        .replace(/^\d+\s*Contributors?[\s\S]*?(?=\[|Lyrics\b)/i, "")
+        .replace(/^.*?\bLyrics\s*\n+/i, "")
+        // Remove Genius "See [Artist] Live / Get tickets" promo boxes
+        .replace(/See .*? LiveGet tickets as low as \$\d+/gi, "")
+        .replace(/You might also like/gi, "")
+        .replace(/\d*Embed$/i, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+
+    // If a section header like [Verse 1] exists near the top, trim any leftover translation language names above it
+    const firstBracket = text.indexOf("[");
+    if (firstBracket > 0 && firstBracket < 250) {
+        const before = text.slice(0, firstBracket);
+        if (/Contributors|Translations|Español|Português|Français|Deutsch|Русский|日本語/i.test(before)) {
+            text = text.slice(firstBracket).trim();
+        }
+    }
+    return text;
+}
+
+function extractBalancedDiv(html: string, startIndex: number): string {
+    let depth = 0;
+    const tagRegex = /<\/?div\b[^>]*>/gi;
+    tagRegex.lastIndex = startIndex;
+
+    let match: RegExpExecArray | null;
+    let contentStart = -1;
+
+    while ((match = tagRegex.exec(html)) !== null) {
+        const isClosing = match[0].startsWith("</");
+        if (!isClosing) {
+            if (depth === 0) contentStart = tagRegex.lastIndex;
+            depth++;
+        } else {
+            depth--;
+            if (depth === 0 && contentStart !== -1) {
+                return html.slice(contentStart, match.index);
+            }
+        }
+    }
+    return "";
+}
+
 function slugifyAZ(str: string): string {
     return str.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -66,7 +112,7 @@ function firstValid(promises: Promise<NativeLyricsResult | null>[]): Promise<Nat
 
         for (const p of promises) {
             p.then(res => {
-                if (res && (res.syncedLrc || res.plain)) {
+                if (res && (res.syncedLrc || (res.plain && res.plain.length > 20))) {
                     resolve(res);
                 } else if (--pending === 0) {
                     resolve(null);
@@ -180,10 +226,21 @@ async function fromGenius(title: string, artist: string): Promise<NativeLyricsRe
     const html = await electronGet(songUrl);
     if (!html) return null;
 
-    const matches = [...html.matchAll(/<div[^>]*data-lyrics-container="true"[^>]*>([\s\S]*?)<\/div>/gi)];
-    if (matches.length === 0) return null;
+    // Strip Genius's sticky header bar inside the lyrics container before parsing
+    const cleanedHtml = html.replace(/<div[^>]*class="[^"]*LyricsHeader[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/gi, "");
 
-    const text = matches.map(m => decodeHtml(m[1])).join("\n\n").trim();
+    const blocks: string[] = [];
+    const containerRegex = /<div[^>]*data-lyrics-container="true"[^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = containerRegex.exec(cleanedHtml)) !== null) {
+        const inner = extractBalancedDiv(cleanedHtml, m.index);
+        if (inner) {
+            const decoded = decodeHtml(inner);
+            if (decoded) blocks.push(decoded);
+        }
+    }
+
+    const text = cleanGeniusText(blocks.join("\n\n"));
     return text ? { syncedLrc: null, plain: text, source: "Genius.com" } : null;
 }
 
@@ -222,10 +279,13 @@ async function fromAZLyrics(title: string, artist: string): Promise<NativeLyrics
     const html = await electronGet(makeUrl("azlyrics.com", ["lyrics", artistSlug, `${titleSlug}.html`]));
     if (!html) return null;
 
-    const match = html.match(/<!-- Usage of azlyrics\.com content[\s\S]*?-->([\s\S]*?)<\/div>/i);
-    if (!match) return null;
+    const marker = html.indexOf("Usage of azlyrics.com content");
+    if (marker === -1) return null;
+    const divStart = html.lastIndexOf("<div", marker);
+    if (divStart === -1) return null;
 
-    const text = decodeHtml(match[1]);
+    const inner = extractBalancedDiv(html, divStart);
+    const text = decodeHtml(inner);
     return text.length > 40 ? { syncedLrc: null, plain: text, source: "AZLyrics" } : null;
 }
 
@@ -256,10 +316,11 @@ async function fromLyricsFreak(title: string, artist: string): Promise<NativeLyr
     const pageHtml = await electronGet(makeUrl("lyricsfreak.com", [linkMatch[1]]));
     if (!pageHtml) return null;
 
-    const lyricMatch = pageHtml.match(/<div[^>]*id="content"[^>]*class="lyrictxt[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    if (!lyricMatch) return null;
+    const divMatch = /<div[^>]*id="content"[^>]*class="lyrictxt[^"]*"[^>]*>/i.exec(pageHtml);
+    if (!divMatch) return null;
 
-    const text = decodeHtml(lyricMatch[1]);
+    const inner = extractBalancedDiv(pageHtml, divMatch.index);
+    const text = decodeHtml(inner);
     return text.length > 40 ? { syncedLrc: null, plain: text, source: "LyricsFreak" } : null;
 }
 
@@ -306,7 +367,6 @@ export async function searchNativeLyrics(
         }
     }
 
-    // Parallel Tier 1: Race synced databases simultaneously
     const syncedHit = await firstValid([
         fromNetease(title, artist),
         fromQQMusic(title, artist),
@@ -314,7 +374,6 @@ export async function searchNativeLyrics(
     ]);
     if (syncedHit) return syncedHit;
 
-    // Parallel Tier 2: Race all plain-text scrapers simultaneously
     const plainHit = await firstValid([
         fromGenius(title, artist),
         fromMusixmatch(title, artist),
