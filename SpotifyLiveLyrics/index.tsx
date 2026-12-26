@@ -54,13 +54,26 @@ interface ScatteredChar {
 }
 
 interface ScatteredLineLayout {
-    baseX: number; // percentage 12..78
-    baseY: number; // percentage 14..82
+    baseX: number; // percentage
+    baseY: number; // percentage
     tilt: number;
     chars: ScatteredChar[];
 }
 
+interface CoverPalette {
+    primary: string;
+    accent: string;
+    glow: string;
+}
+
+const DEFAULT_PALETTE: CoverPalette = {
+    primary: "#f3ede0",
+    accent: "#f7d488",
+    glow: "rgba(212, 56, 44, 0.85)",
+};
+
 const lyricsCache = new Map<string, LyricsResult>();
+const paletteCache = new Map<string, CoverPalette>();
 
 const SOURCES = [
     { id: "auto", label: "Auto (Instant Synced Race)" },
@@ -89,8 +102,15 @@ const settings = definePluginSettings({
     },
     minimizedScatterOverlay: {
         type: OptionType.BOOLEAN,
-        description: "Show Limbus/LoR-style scattered letter-by-letter lyrics on screen when minimized",
+        description: "Show Limbus/LoR-style letter-by-letter lyrics on screen when minimized",
         default: true,
+    },
+    minimizedOverlayScale: {
+        type: OptionType.SLIDER,
+        description: "Size scale for the minimized kinetic lyrics overlay",
+        markers: [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
+        default: 1.0,
+        stickToMarkers: false,
     },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
@@ -98,6 +118,72 @@ const settings = definePluginSettings({
         default: true,
     },
 });
+
+function extractCoverPalette(coverUrl: string | null): Promise<CoverPalette> {
+    if (!coverUrl) return Promise.resolve(DEFAULT_PALETTE);
+    if (paletteCache.has(coverUrl)) return Promise.resolve(paletteCache.get(coverUrl)!);
+
+    return new Promise(resolve => {
+        const img = new Image();
+        img.crossOrigin = "Anonymous";
+        img.onload = () => {
+            try {
+                const canvas = document.createElement("canvas");
+                canvas.width = 32;
+                canvas.height = 32;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) {
+                    resolve(DEFAULT_PALETTE);
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, 32, 32);
+                const data = ctx.getImageData(0, 0, 32, 32).data;
+
+                let bestScore = -1;
+                let bestR = 235;
+                let bestG = 215;
+                let bestB = 180;
+
+                for (let i = 0; i < data.length; i += 4) {
+                    const r = data[i];
+                    const g = data[i + 1];
+                    const b = data[i + 2];
+                    const a = data[i + 3];
+                    if (a < 128) continue;
+
+                    const max = Math.max(r, g, b);
+                    const min = Math.min(r, g, b);
+                    const lum = (max + min) / 2;
+                    const sat = max === min ? 0 : (max - min) / (lum > 127 ? 510 - max - min : max + min);
+
+                    if (lum < 35 || lum > 240) continue;
+                    const score = sat * 2.2 + (lum / 255) * 0.8;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestR = r;
+                        bestG = g;
+                        bestB = b;
+                    }
+                }
+
+                const lift = (c: number) => Math.min(255, Math.round(c + (255 - c) * 0.35));
+                const soft = (c: number) => Math.min(255, Math.round(c + (255 - c) * 0.72));
+
+                const palette: CoverPalette = {
+                    primary: `rgb(${soft(bestR)}, ${soft(bestG)}, ${soft(bestB)})`,
+                    accent: `rgb(${lift(bestR)}, ${lift(bestG)}, ${lift(bestB)})`,
+                    glow: `rgba(${bestR}, ${bestG}, ${bestB}, 0.9)`,
+                };
+                paletteCache.set(coverUrl, palette);
+                resolve(palette);
+            } catch {
+                resolve(DEFAULT_PALETTE);
+            }
+        };
+        img.onerror = () => resolve(DEFAULT_PALETTE);
+        img.src = coverUrl;
+    });
+}
 
 function seededRandom(seed: number): () => number {
     let s = seed % 2147483647;
@@ -108,14 +194,19 @@ function seededRandom(seed: number): () => number {
     };
 }
 
-function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLineLayout {
+function getCharAdvance(ch: string): number {
+    if ("ilI1.,'!:;|".includes(ch)) return 9;
+    if ("fjrt()-[]\"".includes(ch)) return 11;
+    if ("mwMW@#%&".includes(ch)) return 21;
+    if (ch >= "A" && ch <= "Z") return 17;
+    return 14.5;
+}
+
+function buildScatteredLayout(line: LyricLine, lineIndex: number, overlayScale: number): ScatteredLineLayout {
     const rand = seededRandom((line.time || 1) + lineIndex * 9973);
+    const s = Math.max(0.4, overlayScale || 1);
 
-    // Pick a random screen region avoiding edges and top bar
-    const baseX = 12 + rand() * 56; // 12% to 68% vw
-    const baseY = 14 + rand() * 68; // 14% to 82% vh
-    const tilt = (rand() - 0.5) * 14; // -7deg to +7deg overall line tilt
-
+    const tilt = (rand() - 0.5) * 6;
     const chars: ScatteredChar[] = [];
 
     if (line.isInstrumental) {
@@ -124,12 +215,17 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLine
             appearTime: line.time,
             xOffset: 0,
             yOffset: 0,
-            rotate: (rand() - 0.5) * 16,
-            scale: 1.35,
+            rotate: (rand() - 0.5) * 10,
+            scale: 1.25,
             isSpace: false,
             isAccent: true,
         });
-        return { baseX, baseY, tilt, chars };
+        return {
+            baseX: 25 + rand() * 50,
+            baseY: 20 + rand() * 58,
+            tilt: 0,
+            chars,
+        };
     }
 
     const words = line.words.length > 0 ? line.words : buildInterpolatedWords(line.text, line.time, line.endTime);
@@ -141,16 +237,15 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLine
         const step = letters.length > 1 ? wordSpan / letters.length : 0;
 
         letters.forEach((ch, cIdx) => {
-            const jitterY = (rand() - 0.5) * 18;
-            const jitterX = (rand() - 0.5) * 4;
-            const rot = (rand() - 0.5) * 22;
-            const scale = 0.92 + rand() * 0.32;
-            const isAccent = cIdx === 0 && (wIdx === 0 || rand() > 0.55);
+            const jitterY = (rand() - 0.5) * 5 * s;
+            const rot = (rand() - 0.5) * 8;
+            const scale = 0.96 + rand() * 0.12;
+            const isAccent = cIdx === 0 && (wIdx === 0 || rand() > 0.65);
 
             chars.push({
                 char: ch,
                 appearTime: wt.time + cIdx * step,
-                xOffset: cursorX + jitterX,
+                xOffset: cursorX,
                 yOffset: jitterY,
                 rotate: rot,
                 scale,
@@ -158,10 +253,9 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLine
                 isAccent,
             });
 
-            cursorX += ch === "i" || ch === "l" || ch === "'" || ch === "." || ch === "," ? 11 : 17;
+            cursorX += getCharAdvance(ch) * s;
         });
 
-        // Space after word
         if (wIdx < words.length - 1) {
             chars.push({
                 char: " ",
@@ -173,9 +267,15 @@ function buildScatteredLayout(line: LyricLine, lineIndex: number): ScatteredLine
                 isSpace: true,
                 isAccent: false,
             });
-            cursorX += 14;
+            cursorX += 13 * s;
         }
     });
+
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const widthPct = Math.min(78, (cursorX / vw) * 100);
+    const maxStartPct = Math.max(10, 88 - widthPct);
+    const baseX = 8 + rand() * Math.max(2, maxStartPct - 8);
+    const baseY = 16 + rand() * 66;
 
     return { baseX, baseY, tilt, chars };
 }
@@ -536,16 +636,25 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
 }
 
 function FloatingLyricsDock() {
-    const { timeOffsetMs, buttonLeftPx, minimizedScatterOverlay, autoEstimatePlainSync, spotifySpDcCookie } = settings.use([
+    const {
+        timeOffsetMs,
+        buttonLeftPx,
+        minimizedScatterOverlay,
+        minimizedOverlayScale,
+        autoEstimatePlainSync,
+        spotifySpDcCookie,
+    } = settings.use([
         "timeOffsetMs",
         "buttonLeftPx",
         "minimizedScatterOverlay",
+        "minimizedOverlayScale",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
     ]);
     const [isOpen, setIsOpen] = useState<boolean>(false);
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
+    const [palette, setPalette] = useState<CoverPalette>(DEFAULT_PALETTE);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
     const [syncMode, setSyncMode] = useState<"spotify-store" | "presence">("presence");
     const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -569,6 +678,17 @@ function FloatingLyricsDock() {
     const trackRef = useRef<TrackInfo | null>(null);
 
     const totalOffset = timeOffsetMs + localOffsetMs;
+    const scaleFactor = Math.max(0.4, minimizedOverlayScale || 1);
+
+    useEffect(() => {
+        let active = true;
+        extractCoverPalette(track?.coverUrl || null).then(p => {
+            if (active) setPalette(p);
+        });
+        return () => {
+            active = false;
+        };
+    }, [track?.coverUrl]);
 
     useEffect(() => {
         let rafId: number;
@@ -711,8 +831,8 @@ function FloatingLyricsDock() {
 
     const scatterLayout = useMemo(() => {
         if (!currentLine) return null;
-        return buildScatteredLayout(currentLine, activeIndex);
-    }, [currentLine, activeIndex]);
+        return buildScatteredLayout(currentLine, activeIndex, scaleFactor);
+    }, [currentLine, activeIndex, scaleFactor]);
 
     return (
         <>
@@ -724,13 +844,13 @@ function FloatingLyricsDock() {
                 @keyframes pmLetterSnap {
                     0% {
                         opacity: 0;
-                        filter: blur(6px);
-                        transform: translate(var(--tx), calc(var(--ty) - 14px)) rotate(calc(var(--rot) * 1.8)) scale(1.45);
+                        filter: blur(4px);
+                        transform: translate(var(--tx), calc(var(--ty) - 8px)) rotate(calc(var(--rot) * 1.4)) scale(1.22);
                     }
-                    65% {
+                    70% {
                         opacity: 1;
                         filter: blur(0px);
-                        transform: translate(var(--tx), calc(var(--ty) + 2px)) rotate(calc(var(--rot) * 0.85)) scale(0.96);
+                        transform: translate(var(--tx), calc(var(--ty) + 1px)) rotate(calc(var(--rot) * 0.9)) scale(0.98);
                     }
                     100% {
                         opacity: 1;
@@ -738,17 +858,9 @@ function FloatingLyricsDock() {
                         transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--sc));
                     }
                 }
-                @keyframes pmLetterDrift {
-                    0%, 100% {
-                        transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--sc));
-                    }
-                    50% {
-                        transform: translate(var(--tx), calc(var(--ty) - 3px)) rotate(calc(var(--rot) + 1.5deg)) scale(var(--sc));
-                    }
-                }
             `}</style>
 
-            {/* Limbus / LoR-inspired Kinetic Scatter Overlay when minimized */}
+            {/* Limbus / LoR-inspired Kinetic Typography Overlay when minimized */}
             {!isOpen && minimizedScatterOverlay && track && scatterLayout && currentLine && (
                 <div
                     key={`${track.syncId}-${activeIndex}`}
@@ -774,6 +886,8 @@ function FloatingLyricsDock() {
                             const isVisible = elapsedMs >= c.appearTime;
                             if (!isVisible) return null;
 
+                            const baseFontPx = currentLine.isInstrumental ? 32 : c.isAccent ? 26 : 22;
+
                             return (
                                 <span
                                     key={idx}
@@ -782,19 +896,19 @@ function FloatingLyricsDock() {
                                         left: 0,
                                         top: 0,
                                         fontFamily: "'Cinzel', 'Playfair Display', 'Georgia', serif",
-                                        fontSize: currentLine.isInstrumental ? "34px" : c.isAccent ? "28px" : "23px",
+                                        fontSize: `${Math.round(baseFontPx * scaleFactor)}px`,
                                         fontWeight: c.isAccent ? 800 : 600,
-                                        letterSpacing: "0.04em",
+                                        letterSpacing: "0.03em",
                                         color: currentLine.isInstrumental
-                                            ? "#e6c373"
+                                            ? palette.accent
                                             : c.isAccent
-                                              ? "#f7d488"
-                                              : "#f3ede0",
+                                              ? palette.accent
+                                              : palette.primary,
                                         textShadow: currentLine.isInstrumental
-                                            ? "0 0 18px rgba(212, 56, 44, 0.9), 0 2px 10px rgba(0, 0, 0, 0.95)"
+                                            ? `0 0 18px ${palette.glow}, 0 2px 10px rgba(0, 0, 0, 0.95)`
                                             : c.isAccent
-                                              ? "0 0 14px rgba(196, 43, 43, 0.85), 0 2px 8px rgba(0, 0, 0, 0.95)"
-                                              : "0 0 10px rgba(0, 0, 0, 0.95), 0 2px 6px rgba(0, 0, 0, 0.9)",
+                                              ? `0 0 14px ${palette.glow}, 0 2px 8px rgba(0, 0, 0, 0.95)`
+                                              : `0 0 8px ${palette.glow}, 0 2px 6px rgba(0, 0, 0, 0.92)`,
                                         userSelect: "none",
                                         whiteSpace: "pre",
                                         "--tx": `${c.xOffset}px`,
@@ -802,8 +916,8 @@ function FloatingLyricsDock() {
                                         "--rot": `${c.rotate}deg`,
                                         "--sc": c.scale,
                                         animation: currentLine.isInstrumental
-                                            ? "pmLetterSnap 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.35s infinite"
-                                            : "pmLetterSnap 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards",
+                                            ? "pmLetterSnap 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.32s infinite"
+                                            : "pmLetterSnap 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards",
                                     } as React.CSSProperties}
                                 >
                                     {c.char}
@@ -830,14 +944,14 @@ function FloatingLyricsDock() {
                     height: "26px",
                     padding: "0 11px",
                     borderRadius: "999px",
-                    border: "1px solid rgba(255, 255, 255, 0.14)",
+                    border: `1px solid ${track ? palette.glow : "rgba(255, 255, 255, 0.14)"}`,
                     background: isOpen
-                        ? "linear-gradient(135deg, #1DB954 0%, #159643 100%)"
+                        ? `linear-gradient(135deg, ${palette.accent} 0%, ${palette.glow} 100%)`
                         : "rgba(24, 25, 28, 0.92)",
                     backdropFilter: "blur(8px)",
-                    color: "#ffffff",
+                    color: isOpen ? "#111214" : "#ffffff",
                     fontSize: "11.5px",
-                    fontWeight: 600,
+                    fontWeight: 700,
                     cursor: "pointer",
                     display: "flex",
                     alignItems: "center",
@@ -852,8 +966,8 @@ function FloatingLyricsDock() {
                         width: "7px",
                         height: "7px",
                         borderRadius: "50%",
-                        backgroundColor: track ? (isPaused ? "#f0b232" : isOpen ? "#ffffff" : "#1DB954") : "#72767d",
-                        boxShadow: track && !isPaused ? "0 0 6px #1DB954" : "none",
+                        backgroundColor: track ? (isPaused ? "#f0b232" : isOpen ? "#111214" : palette.accent) : "#72767d",
+                        boxShadow: track && !isPaused ? `0 0 6px ${palette.glow}` : "none",
                         flexShrink: 0,
                     }}
                 />
@@ -1051,7 +1165,7 @@ function FloatingLyricsDock() {
                                         style={{
                                             height: "100%",
                                             width: `${progressPct}%`,
-                                            backgroundColor: "#1DB954",
+                                            backgroundColor: palette.accent,
                                         }}
                                     />
                                 </div>
@@ -1066,7 +1180,7 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     <span>{formatTime(elapsedMs)}</span>
-                                    <span style={{ color: syncMode === "spotify-store" ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
+                                    <span style={{ color: syncMode === "spotify-store" ? palette.accent : "rgba(255,255,255,0.45)" }}>
                                         {syncMode === "spotify-store" ? "● Spotify Live Socket" : "Discord Presence"}
                                     </span>
                                     <span>{formatTime(durationMs)}</span>
@@ -1108,7 +1222,7 @@ function FloatingLyricsDock() {
                                     <button
                                         onClick={() => setReloadKey(k => k + 1)}
                                         style={{
-                                            backgroundColor: "#1DB954",
+                                            backgroundColor: palette.accent,
                                             color: "#000000",
                                             border: "none",
                                             borderRadius: "6px",
@@ -1199,7 +1313,7 @@ function FloatingLyricsDock() {
                                                     fontWeight: isCurrent ? 800 : 600,
                                                     color: isNote
                                                         ? isCurrent
-                                                            ? "#1DB954"
+                                                            ? palette.accent
                                                             : isPast
                                                               ? "rgba(255, 255, 255, 0.2)"
                                                               : "rgba(255, 255, 255, 0.45)"
@@ -1212,7 +1326,7 @@ function FloatingLyricsDock() {
                                                     transition: "transform 0.2s ease, font-size 0.18s ease",
                                                     lineHeight: 1.4,
                                                     cursor: isNote ? "default" : "pointer",
-                                                    borderLeft: isCurrent ? "3px solid #1DB954" : "3px solid transparent",
+                                                    borderLeft: isCurrent ? `3px solid ${palette.accent}` : "3px solid transparent",
                                                     paddingLeft: "10px",
                                                 }}
                                             >
@@ -1220,7 +1334,7 @@ function FloatingLyricsDock() {
                                                     <span
                                                         style={{
                                                             display: "inline-block",
-                                                            textShadow: isCurrent ? "0 0 14px rgba(29, 185, 84, 0.85)" : "none",
+                                                            textShadow: isCurrent ? `0 0 14px ${palette.glow}` : "none",
                                                             animation:
                                                                 isCurrent && !isPaused
                                                                     ? "vcLyricsNotePulse 1.4s ease-in-out infinite"
@@ -1240,7 +1354,7 @@ function FloatingLyricsDock() {
                                                                     style={{
                                                                         color: sung ? "#ffffff" : "rgba(255, 255, 255, 0.36)",
                                                                         textShadow: singingNow
-                                                                            ? "0 0 14px rgba(29, 185, 84, 0.85)"
+                                                                            ? `0 0 14px ${palette.glow}`
                                                                             : sung
                                                                               ? "0 1px 8px rgba(255, 255, 255, 0.25)"
                                                                               : "none",
@@ -1365,10 +1479,10 @@ function FloatingLyricsDock() {
                                                 onClick={() => setLocalOffsetMs(0)}
                                                 title="Reset track offset"
                                                 style={{
-                                                    background: "rgba(29,185,84,0.2)",
+                                                    background: "rgba(255,255,255,0.14)",
                                                     border: "none",
                                                     borderRadius: "4px",
-                                                    color: "#1DB954",
+                                                    color: palette.accent,
                                                     fontWeight: 600,
                                                     fontSize: "9.5px",
                                                     padding: "2px 5px",
@@ -1380,7 +1494,7 @@ function FloatingLyricsDock() {
                                         )}
                                     </>
                                 )}
-                                {copiedToast && <span style={{ color: "#1DB954", fontWeight: 600 }}>✓ {copiedToast}</span>}
+                                {copiedToast && <span style={{ color: palette.accent, fontWeight: 600 }}>✓ {copiedToast}</span>}
                             </div>
 
                             <span>
