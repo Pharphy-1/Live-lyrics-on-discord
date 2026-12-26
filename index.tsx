@@ -22,6 +22,14 @@ interface TrackInfo {
     end: number;
 }
 
+interface LyricsResult {
+    synced: LyricLine[];
+    plain: string | null;
+    source: string;
+}
+
+type SourcePreference = "auto" | "lrclib" | "netease" | "genius" | "lyricsovh";
+
 const settings = definePluginSettings({
     timeOffsetMs: {
         type: OptionType.NUMBER,
@@ -34,6 +42,13 @@ const settings = definePluginSettings({
         default: 150,
     },
 });
+
+function cleanTrackTitle(title: string): string {
+    return title
+        .replace(/\s*\([^)]*(?:feat|ft|remaster|version|edit|mix|live|deluxe|bonus)[^)]*\)/gi, "")
+        .replace(/\s*-\s*(?:remaster|single|live|acoustic|radio edit|deluxe).*$/i, "")
+        .trim();
+}
 
 function parseLRC(lrc: string): LyricLine[] {
     const lines: LyricLine[] = [];
@@ -59,11 +74,9 @@ function parseLRC(lrc: string): LyricLine[] {
     return lines.sort((a, b) => a.time - b.time);
 }
 
-async function fetchLyrics(track: TrackInfo): Promise<{ synced: LyricLine[]; plain: string | null; source: string }> {
+async function fetchFromLrclib(track: TrackInfo, primaryArtist: string, cleanTitle: string): Promise<LyricsResult | null> {
     const durationSec = Math.round((track.end - track.start) / 1000);
-    const primaryArtist = track.artist.split(";")[0].trim();
 
-    // 1. Primary Source: LRCLIB (Exact match -> Search fallback)
     try {
         const params = new URLSearchParams({
             track_name: track.title,
@@ -75,8 +88,7 @@ async function fetchLyrics(track: TrackInfo): Promise<{ synced: LyricLine[]; pla
         let res = await fetch(`https://lrclib.net{params.toString()}`);
         if (!res.ok) {
             const searchParams = new URLSearchParams({
-                track_name: track.title,
-                artist_name: primaryArtist,
+                q: `${cleanTitle} ${primaryArtist}`,
             });
             const searchRes = await fetch(`https://lrclib.net{searchParams.toString()}`);
             if (searchRes.ok) {
@@ -98,25 +110,136 @@ async function fetchLyrics(track: TrackInfo): Promise<{ synced: LyricLine[]; pla
             }
         }
     } catch {
-        // Fall through to secondary source
+        // Ignore and fall through
     }
+    return null;
+}
 
-    // 2. Fallback Source: lyrics.ovh (Plain lyrics)
+async function fetchFromNetease(primaryArtist: string, cleanTitle: string): Promise<LyricsResult | null> {
+    try {
+        const query = encodeURIComponent(`${cleanTitle} ${primaryArtist}`);
+        const searchUrl = `https://163.com{query}&type=1&offset=0&total=true&limit=5`;
+        const proxiedSearch = `https://allorigins.win{encodeURIComponent(searchUrl)}`;
+
+        const searchRes = await fetch(proxiedSearch);
+        if (!searchRes.ok) return null;
+
+        const searchData = await searchRes.json();
+        const songs = searchData?.result?.songs;
+        if (!Array.isArray(songs) || songs.length === 0) return null;
+
+        const songId = songs[0].id;
+        const lyricUrl = `https://163.com{songId}&lv=1&kv=1&tv=-1`;
+        const proxiedLyric = `https://allorigins.win{encodeURIComponent(lyricUrl)}`;
+
+        const lyricRes = await fetch(proxiedLyric);
+        if (!lyricRes.ok) return null;
+
+        const lyricData = await lyricRes.json();
+        const rawLrc = lyricData?.lrc?.lyric;
+        if (!rawLrc) return null;
+
+        const parsed = parseLRC(rawLrc);
+        if (parsed.length > 0) {
+            return { synced: parsed, plain: rawLrc, source: "NetEase (Synced)" };
+        }
+        return { synced: [], plain: rawLrc.replace(/\[[^\]]+\]/g, "").trim(), source: "NetEase (Unsynced)" };
+    } catch {
+        return null;
+    }
+}
+
+async function fetchFromGenius(primaryArtist: string, cleanTitle: string): Promise<LyricsResult | null> {
+    try {
+        const query = encodeURIComponent(`${cleanTitle} ${primaryArtist}`);
+        const searchApi = `https://genius.com{query}`;
+        const searchRes = await fetch(`https://allorigins.win{encodeURIComponent(searchApi)}`);
+        if (!searchRes.ok) return null;
+
+        const searchJson = await searchRes.json();
+        const sections = searchJson?.response?.sections || [];
+        let songUrl: string | null = null;
+
+        for (const section of sections) {
+            if (section.type === "song" && Array.isArray(section.hits) && section.hits.length > 0) {
+                songUrl = section.hits[0]?.result?.url || null;
+                break;
+            }
+        }
+
+        if (!songUrl) return null;
+
+        const pageRes = await fetch(`https://allorigins.win{encodeURIComponent(songUrl)}`);
+        if (!pageRes.ok) return null;
+
+        const html = await pageRes.text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const containers = doc.querySelectorAll('[data-lyrics-container="true"]');
+
+        if (containers.length === 0) return null;
+
+        const blocks: string[] = [];
+        containers.forEach(el => {
+            el.querySelectorAll("br").forEach(br => br.replaceWith("\n"));
+            const text = el.textContent?.trim();
+            if (text) blocks.push(text);
+        });
+
+        const fullLyrics = blocks.join("\n\n").trim();
+        if (fullLyrics) {
+            return { synced: [], plain: fullLyrics, source: "Genius.com" };
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+async function fetchFromLyricsOvh(primaryArtist: string, cleanTitle: string): Promise<LyricsResult | null> {
     try {
         const ovhRes = await fetch(
-            `https://lyrics.ovh{encodeURIComponent(primaryArtist)}/${encodeURIComponent(track.title)}`
+            `https://lyrics.ovh{encodeURIComponent(primaryArtist)}/${encodeURIComponent(cleanTitle)}`
         );
         if (ovhRes.ok) {
             const data = await ovhRes.json();
             if (data.lyrics) {
-                return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh (Fallback)" };
+                return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh" };
             }
         }
     } catch {
-        // Ignore network errors
+        // Ignore
+    }
+    return null;
+}
+
+async function fetchLyrics(track: TrackInfo, preferredSource: SourcePreference): Promise<LyricsResult> {
+    const primaryArtist = track.artist.split(";")[0].trim();
+    const cleanTitle = cleanTrackTitle(track.title);
+
+    if (preferredSource === "lrclib") {
+        return (await fetchFromLrclib(track, primaryArtist, cleanTitle)) || { synced: [], plain: null, source: "None (LRCLIB)" };
+    }
+    if (preferredSource === "netease") {
+        return (await fetchFromNetease(primaryArtist, cleanTitle)) || { synced: [], plain: null, source: "None (NetEase)" };
+    }
+    if (preferredSource === "genius") {
+        return (await fetchFromGenius(primaryArtist, cleanTitle)) || { synced: [], plain: null, source: "None (Genius)" };
+    }
+    if (preferredSource === "lyricsovh") {
+        return (await fetchFromLyricsOvh(primaryArtist, cleanTitle)) || { synced: [], plain: null, source: "None (lyrics.ovh)" };
     }
 
-    return { synced: [], plain: null, source: "None" };
+    // Auto Cascade: LRCLIB -> NetEase (Synced) -> Genius.com -> lyrics.ovh
+    return (
+        (await fetchFromLrclib(track, primaryArtist, cleanTitle)) ||
+        (await fetchFromNetease(primaryArtist, cleanTitle)) ||
+        (await fetchFromGenius(primaryArtist, cleanTitle)) ||
+        (await fetchFromLyricsOvh(primaryArtist, cleanTitle)) || {
+            synced: [],
+            plain: null,
+            source: "None",
+        }
+    );
 }
 
 function getCurrentSpotifyTrack(): TrackInfo | null {
@@ -144,6 +267,8 @@ function FloatingLyricsDock() {
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
     const [plainLyrics, setPlainLyrics] = useState<string | null>(null);
     const [source, setSource] = useState<string>("");
+    const [preferredSource, setPreferredSource] = useState<SourcePreference>("auto");
+    const [reloadKey, setReloadKey] = useState<number>(0);
     const [loading, setLoading] = useState<boolean>(false);
     const [activeIndex, setActiveIndex] = useState<number>(-1);
 
@@ -193,7 +318,7 @@ function FloatingLyricsDock() {
         setPlainLyrics(null);
         setActiveIndex(-1);
 
-        fetchLyrics(track).then(result => {
+        fetchLyrics(track, preferredSource).then(result => {
             if (cancelled) return;
             setSyncedLines(result.synced);
             setPlainLyrics(result.plain);
@@ -204,13 +329,13 @@ function FloatingLyricsDock() {
         return () => {
             cancelled = true;
         };
-    }, [track?.syncId]);
+    }, [track?.syncId, preferredSource, reloadKey]);
 
     useEffect(() => {
         if (!dragging) return;
         const onMove = (e: MouseEvent) => {
             setPos({
-                x: Math.max(0, Math.min(window.innerWidth - 320, e.clientX - dragOffset.x)),
+                x: Math.max(0, Math.min(window.innerWidth - 340, e.clientX - dragOffset.x)),
                 y: Math.max(0, Math.min(window.innerHeight - 60, e.clientY - dragOffset.y)),
             });
         };
@@ -269,7 +394,7 @@ function FloatingLyricsDock() {
                         position: "fixed",
                         left: `${pos.x}px`,
                         top: `${pos.y}px`,
-                        width: "320px",
+                        width: "340px",
                         backgroundColor: "var(--background-floating, #18191c)",
                         border: "1px solid var(--background-modifier-accent, #2f3136)",
                         borderRadius: "10px",
@@ -281,8 +406,12 @@ function FloatingLyricsDock() {
                         userSelect: "none",
                     }}
                 >
+                    {/* Header (Draggable) */}
                     <div
                         onMouseDown={e => {
+                            if ((e.target as HTMLElement).tagName === "SELECT" || (e.target as HTMLElement).tagName === "BUTTON") {
+                                return;
+                            }
                             setDragging(true);
                             setDragOffset({ x: e.clientX - pos.x, y: e.clientY - pos.y });
                         }}
@@ -294,9 +423,10 @@ function FloatingLyricsDock() {
                             justifyContent: "space-between",
                             cursor: "grab",
                             borderBottom: "1px solid var(--background-modifier-accent)",
+                            gap: "6px",
                         }}
                     >
-                        <div style={{ overflow: "hidden", paddingRight: "8px" }}>
+                        <div style={{ overflow: "hidden", flex: 1 }}>
                             <div
                                 style={{
                                     fontWeight: 700,
@@ -321,6 +451,46 @@ function FloatingLyricsDock() {
                                 {track ? track.artist.replace(/;/g, ",") : "Waiting for Spotify..."}
                             </div>
                         </div>
+
+                        {/* Source Selector & Controls */}
+                        <select
+                            value={preferredSource}
+                            onChange={e => setPreferredSource(e.target.value as SourcePreference)}
+                            title="Lyrics Source"
+                            style={{
+                                backgroundColor: "var(--background-tertiary, #2f3136)",
+                                color: "var(--text-normal)",
+                                border: "1px solid var(--background-modifier-accent)",
+                                borderRadius: "4px",
+                                fontSize: "11px",
+                                padding: "2px 4px",
+                                cursor: "pointer",
+                            }}
+                        >
+                            <option value="auto">Auto</option>
+                            <option value="lrclib">LRCLIB</option>
+                            <option value="netease">NetEase</option>
+                            <option value="genius">Genius</option>
+                            <option value="lyricsovh">lyrics.ovh</option>
+                        </select>
+
+                        <button
+                            onClick={() => setReloadKey(k => k + 1)}
+                            style={{
+                                background: "transparent",
+                                border: "none",
+                                color: "var(--interactive-normal)",
+                                cursor: "pointer",
+                                fontSize: "14px",
+                                lineHeight: 1,
+                                padding: "2px 4px",
+                                flexShrink: 0,
+                            }}
+                            title="Retry Lyrics Search"
+                        >
+                            ↻
+                        </button>
+
                         <button
                             onClick={() => setIsOpen(false)}
                             style={{
@@ -328,7 +498,7 @@ function FloatingLyricsDock() {
                                 border: "none",
                                 color: "var(--interactive-normal)",
                                 cursor: "pointer",
-                                fontSize: "16px",
+                                fontSize: "15px",
                                 lineHeight: 1,
                                 padding: "2px 4px",
                                 flexShrink: 0,
@@ -339,15 +509,17 @@ function FloatingLyricsDock() {
                         </button>
                     </div>
 
+                    {/* Lyrics Body */}
                     <div
                         style={{
                             padding: "14px 12px",
-                            maxHeight: "230px",
+                            maxHeight: "250px",
                             overflowY: "auto",
                             display: "flex",
                             flexDirection: "column",
                             gap: "8px",
                             textAlign: "center",
+                            userSelect: "text",
                         }}
                     >
                         {!track && (
@@ -357,7 +529,7 @@ function FloatingLyricsDock() {
                         )}
 
                         {track && loading && (
-                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>Searching lyrics...</div>
+                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>Searching across sources...</div>
                         )}
 
                         {track && !loading && syncedLines.length > 0 && (
@@ -400,12 +572,12 @@ function FloatingLyricsDock() {
 
                         {track && !loading && syncedLines.length === 0 && !plainLyrics && (
                             <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>
-                                No lyrics found on LRCLIB or lyrics.ovh.
+                                No lyrics found on LRCLIB, NetEase, Genius, or lyrics.ovh.
                             </div>
                         )}
 
-                        {track && !loading && source !== "None" && (
-                            <div style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "6px", opacity: 0.7 }}>
+                        {track && !loading && (
+                            <div style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "6px", opacity: 0.75 }}>
                                 Source: {source}
                             </div>
                         )}
@@ -421,7 +593,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Adds a floating, draggable live lyrics window toggled from the top-left bar.",
+    description: "Adds a floating, draggable live lyrics window with LRCLIB, NetEase, Genius, and lyrics.ovh support.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
