@@ -207,9 +207,21 @@ async function fetchDirectLrclib(title: string, artist: string, album: string, d
                 const best = pool[0];
                 if (best?.syncedLyrics) {
                     const parsed = parseLRC(best.syncedLyrics);
-                    if (parsed.length > 0) return { synced: parsed, plain: best.plainLyrics || null, source: "LRCLIB (Synced)" };
+                    if (parsed.length > 0) {
+                        return {
+                            synced: parsed,
+                            plain: best.plainLyrics || null,
+                            source: artist ? "LRCLIB (Synced)" : "LRCLIB (Title Match)",
+                        };
+                    }
                 }
-                if (best?.plainLyrics) return { synced: [], plain: best.plainLyrics, source: "LRCLIB" };
+                if (best?.plainLyrics) {
+                    return {
+                        synced: [],
+                        plain: best.plainLyrics,
+                        source: artist ? "LRCLIB" : "LRCLIB (Title Match)",
+                    };
+                }
             }
         }
     } catch {}
@@ -223,7 +235,13 @@ async function fetchDirectLyrist(title: string, artist: string): Promise<LyricsR
         const res = await fetch(buildFrontendUrl("lyrist.vercel.app", parts));
         if (res.ok) {
             const data = await res.json();
-            if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "Lyrist" };
+            if (data?.lyrics) {
+                return {
+                    synced: [],
+                    plain: data.lyrics.trim(),
+                    source: artist ? "Lyrist" : "Lyrist (Title Match)",
+                };
+            }
         }
     } catch {}
     return null;
@@ -238,6 +256,82 @@ async function fetchDirectLyricsOvh(title: string, artist: string): Promise<Lyri
             if (data?.lyrics) return { synced: [], plain: data.lyrics.trim(), source: "lyrics.ovh" };
         }
     } catch {}
+    return null;
+}
+
+async function searchSinglePass(
+    title: string,
+    artist: string,
+    album: string,
+    durationSec: number,
+    preferredSource: string,
+    spotifyTrackId: string,
+    spotifySpDc: string
+): Promise<LyricsResult | null> {
+    if (preferredSource === "lrclib") {
+        return fetchDirectLrclib(title, artist, album, durationSec);
+    }
+    if (preferredSource === "lyrist") {
+        return fetchDirectLyrist(title, artist);
+    }
+    if (preferredSource === "lyricsovh") {
+        return fetchDirectLyricsOvh(title, artist);
+    }
+
+    if (preferredSource === "auto") {
+        if (spotifyTrackId && spotifySpDc.trim() && Native?.searchNativeLyrics) {
+            try {
+                const spRes = await Native.searchNativeLyrics(title, artist, "spotify", spotifyTrackId, spotifySpDc);
+                if (spRes?.syncedLrc || spRes?.plain) {
+                    return {
+                        synced: spRes.syncedLrc ? parseLRC(spRes.syncedLrc) : [],
+                        plain: spRes.plain,
+                        source: spRes.source,
+                    };
+                }
+            } catch {}
+        }
+
+        const lrclibRes = await fetchDirectLrclib(title, artist, album, durationSec);
+        if (lrclibRes) return lrclibRes;
+
+        const fallbackRacers: Promise<LyricsResult | null>[] = [
+            fetchDirectLyrist(title, artist),
+            fetchDirectLyricsOvh(title, artist),
+        ];
+
+        if (Native?.searchNativeLyrics) {
+            fallbackRacers.push(
+                Native.searchNativeLyrics(title, artist, "auto", "", "")
+                    .then(nativeRes =>
+                        nativeRes?.syncedLrc || nativeRes?.plain
+                            ? {
+                                  synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                                  plain: nativeRes.plain,
+                                  source: nativeRes.source,
+                              }
+                            : null
+                    )
+                    .catch(() => null)
+            );
+        }
+
+        return firstHit(fallbackRacers);
+    }
+
+    if (Native?.searchNativeLyrics) {
+        try {
+            const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource, spotifyTrackId, spotifySpDc);
+            if (nativeRes?.syncedLrc || nativeRes?.plain) {
+                return {
+                    synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
+                    plain: nativeRes.plain,
+                    source: nativeRes.source,
+                };
+            }
+        } catch {}
+    }
+
     return null;
 }
 
@@ -256,67 +350,12 @@ async function resolveAllLyrics(
         return lyricsCache.get(cacheKey)!;
     }
 
-    let result: LyricsResult | null = null;
+    // Pass 1: Search with Title + Artist
+    let result = await searchSinglePass(title, artist, album, durationSec, preferredSource, spotifyTrackId, spotifySpDc);
 
-    if (preferredSource === "lrclib") {
-        result = await fetchDirectLrclib(title, artist, album, durationSec);
-    } else if (preferredSource === "lyrist") {
-        result = await fetchDirectLyrist(title, artist);
-    } else if (preferredSource === "lyricsovh") {
-        result = await fetchDirectLyricsOvh(title, artist);
-    } else if (preferredSource === "auto") {
-        if (spotifyTrackId && spotifySpDc.trim() && Native?.searchNativeLyrics) {
-            try {
-                const spRes = await Native.searchNativeLyrics(title, artist, "spotify", spotifyTrackId, spotifySpDc);
-                if (spRes?.syncedLrc || spRes?.plain) {
-                    result = {
-                        synced: spRes.syncedLrc ? parseLRC(spRes.syncedLrc) : [],
-                        plain: spRes.plain,
-                        source: spRes.source,
-                    };
-                }
-            } catch {}
-        }
-
-        if (!result) {
-            result = await fetchDirectLrclib(title, artist, album, durationSec);
-        }
-
-        if (!result) {
-            const fallbackRacers: Promise<LyricsResult | null>[] = [
-                fetchDirectLyrist(title, artist),
-                fetchDirectLyricsOvh(title, artist),
-            ];
-
-            if (Native?.searchNativeLyrics) {
-                fallbackRacers.push(
-                    Native.searchNativeLyrics(title, artist, "auto", "", "")
-                        .then(nativeRes =>
-                            nativeRes?.syncedLrc || nativeRes?.plain
-                                ? {
-                                      synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
-                                      plain: nativeRes.plain,
-                                      source: nativeRes.source,
-                                  }
-                                : null
-                        )
-                        .catch(() => null)
-                );
-            }
-
-            result = await firstHit(fallbackRacers);
-        }
-    } else if (Native?.searchNativeLyrics) {
-        try {
-            const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource, spotifyTrackId, spotifySpDc);
-            if (nativeRes?.syncedLrc || nativeRes?.plain) {
-                result = {
-                    synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
-                    plain: nativeRes.plain,
-                    source: nativeRes.source,
-                };
-            }
-        } catch {}
+    // Pass 2: If nothing matched and an artist was provided, ignore the artist and search by song title alone
+    if (!result && artist.trim()) {
+        result = await searchSinglePass(title, "", "", durationSec, preferredSource, "", "");
     }
 
     const finalResult = result || {
