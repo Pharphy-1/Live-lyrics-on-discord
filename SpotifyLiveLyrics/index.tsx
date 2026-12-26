@@ -38,7 +38,15 @@ interface LyricsResult {
     synced: LyricLine[];
     plain: string | null;
     source: string;
-    quality: number; // 3 = word-synced, 2 = line-synced, 1 = plain
+    quality: number;
+}
+
+interface OsPlaybackAnchor {
+    active: boolean;
+    playing: boolean;
+    basePositionMs: number;
+    sampledAt: number;
+    durationMs: number;
 }
 
 const lyricsCache = new Map<string, LyricsResult>();
@@ -68,8 +76,8 @@ const settings = definePluginSettings({
     },
     timeOffsetMs: {
         type: OptionType.NUMBER,
-        description: "Sync offset in ms (default +250ms compensates for Discord Rich Presence IPC latency)",
-        default: 250,
+        description: "Fine-tune sync offset in milliseconds (positive = earlier, negative = later)",
+        default: 0,
     },
     buttonLeftPx: {
         type: OptionType.NUMBER,
@@ -124,11 +132,9 @@ function buildInterpolatedWords(text: string, startTime: number, endTime: number
     const rawWords = text.split(/\s+/).filter(Boolean);
     if (rawWords.length === 0) return [];
 
-    // Cap single-line singing window to 5.5s so long instrumental gaps don't stretch words awkwardly
     const effectiveEnd = Math.min(endTime, startTime + Math.max(1200, Math.min(5500, endTime - startTime)));
     const span = Math.max(300, effectiveEnd - startTime);
 
-    // Weight each word's duration by character length for natural vocal pacing
     const weights = rawWords.map(w => Math.max(2, w.replace(/[^a-zA-Z0-9]/g, "").length));
     const totalWeight = weights.reduce((a, b) => a + b, 0);
 
@@ -142,7 +148,6 @@ function buildInterpolatedWords(text: string, startTime: number, endTime: number
     });
 }
 
-// Parses both standard [mm:ss.xx] LRC and Enhanced <mm:ss.xx> Word-by-Word LRC
 function parseLRC(lrc: string, trackDurationMs = 0): LyricLine[] {
     const rawEntries: { time: number; rawBody: string }[] = [];
     const lineTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
@@ -368,8 +373,6 @@ async function fetchDirectLyricsOvh(title: string, artist: string): Promise<Lyri
     return null;
 }
 
-// Progressive instant resolver: fires all sources at once, renders the VERY FIRST hit in <300ms,
-// and seamlessly upgrades in-place if a synced/word-synced version arrives right after.
 function streamAllLyrics(
     title: string,
     artist: string,
@@ -403,7 +406,6 @@ function streamAllLyrics(
     } else if (preferredSource === "lyricsovh") {
         racers.push(fetchDirectLyricsOvh(title, artist));
     } else if (preferredSource === "auto") {
-        // Launch EVERY source simultaneously on tick 0
         racers.push(fetchDirectLrclib(title, artist, album, durationSec, durationMs));
         if (artist) racers.push(fetchDirectLrclib(title, "", "", durationSec, durationMs));
         racers.push(fetchDirectLyrist(title, artist));
@@ -525,6 +527,8 @@ function FloatingLyricsDock() {
     const [showSearch, setShowSearch] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [elapsedMs, setElapsedMs] = useState<number>(0);
+    const [isOsSynced, setIsOsSynced] = useState<boolean>(false);
+    const [isPaused, setIsPaused] = useState<boolean>(false);
     const [localOffsetMs, setLocalOffsetMs] = useState<number>(0);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
     const [plainLyrics, setPlainLyrics] = useState<string | null>(null);
@@ -543,10 +547,55 @@ function FloatingLyricsDock() {
     const scrollBoxRef = useRef<HTMLDivElement | null>(null);
     const activeLineRef = useRef<HTMLDivElement | null>(null);
     const trackRef = useRef<TrackInfo | null>(null);
+    const osAnchorRef = useRef<OsPlaybackAnchor>({
+        active: false,
+        playing: false,
+        basePositionMs: 0,
+        sampledAt: 0,
+        durationMs: 0,
+    });
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
-    // 60fps requestAnimationFrame clock for silky word-by-word karaoke progression
+    useEffect(() => {
+        if (!Native?.getSystemPlaybackState) return;
+
+        let active = true;
+        const pollOs = async () => {
+            if (!active) return;
+            try {
+                const state = await Native.getSystemPlaybackState();
+                if (!active) return;
+
+                if (state?.available && state.durationMs > 0) {
+                    osAnchorRef.current = {
+                        active: true,
+                        playing: state.playing,
+                        basePositionMs: state.positionMs,
+                        sampledAt: state.sampledAt || Date.now(),
+                        durationMs: state.durationMs,
+                    };
+                    setIsOsSynced(true);
+                    setIsPaused(!state.playing);
+                } else {
+                    osAnchorRef.current.active = false;
+                    setIsOsSynced(false);
+                    setIsPaused(false);
+                }
+            } catch {
+                osAnchorRef.current.active = false;
+                setIsOsSynced(false);
+            }
+        };
+
+        pollOs();
+        const timer = setInterval(pollOs, 300);
+        return () => {
+            active = false;
+            clearInterval(timer);
+        };
+    }, []);
+
     useEffect(() => {
         let rafId: number;
 
@@ -571,7 +620,18 @@ function FloatingLyricsDock() {
                     setTrack(current);
                 }
 
-                const nowElapsed = Math.max(0, Date.now() - current.start + totalOffset);
+                const anchor = osAnchorRef.current;
+                let rawPosMs: number;
+
+                if (anchor.active) {
+                    rawPosMs = anchor.playing
+                        ? anchor.basePositionMs + (Date.now() - anchor.sampledAt)
+                        : anchor.basePositionMs;
+                } else {
+                    rawPosMs = Date.now() - current.start;
+                }
+
+                const nowElapsed = Math.max(0, rawPosMs + totalOffset);
                 setElapsedMs(nowElapsed);
 
                 if (syncedLines.length > 0 && !customQuery) {
@@ -686,7 +746,12 @@ function FloatingLyricsDock() {
         setTimeout(() => setCopiedToast(null), 1300);
     };
 
-    const durationMs = track ? Math.max(1, track.end - track.start) : 1;
+    const durationMs =
+        osAnchorRef.current.active && osAnchorRef.current.durationMs > 0
+            ? osAnchorRef.current.durationMs
+            : track
+              ? Math.max(1, track.end - track.start)
+              : 1;
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
     const currentLineText = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex].text : null;
 
@@ -730,8 +795,8 @@ function FloatingLyricsDock() {
                         width: "7px",
                         height: "7px",
                         borderRadius: "50%",
-                        backgroundColor: track ? (isOpen ? "#ffffff" : "#1DB954") : "#72767d",
-                        boxShadow: track ? "0 0 6px #1DB954" : "none",
+                        backgroundColor: track ? (isPaused ? "#f0b232" : isOpen ? "#ffffff" : "#1DB954") : "#72767d",
+                        boxShadow: track && !isPaused ? "0 0 6px #1DB954" : "none",
                         flexShrink: 0,
                     }}
                 />
@@ -856,7 +921,7 @@ function FloatingLyricsDock() {
                                     {customQuery.trim()
                                         ? "Manual search"
                                         : track
-                                          ? track.artist.replace(/;/g, ", ")
+                                          ? `${track.artist.replace(/;/g, ", ")}${isPaused ? " • Paused" : ""}`
                                           : "Play a track on Spotify"}
                                 </div>
                             </div>
@@ -952,6 +1017,9 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     <span>{formatTime(elapsedMs)}</span>
+                                    <span style={{ color: isOsSynced ? "#1DB954" : "rgba(255,255,255,0.45)" }}>
+                                        {isOsSynced ? "● PC OS Sync" : "Cloud Sync"}
+                                    </span>
                                     <span>{formatTime(durationMs)}</span>
                                 </div>
                             </div>
@@ -1028,7 +1096,6 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
-                        {/* Word-by-Word Karaoke Viewport */}
                         <div
                             ref={scrollBoxRef}
                             style={{
@@ -1213,7 +1280,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Instant word-by-word Spotify karaoke lyrics with parallel 13-site racing.",
+    description: "OS-locked word-by-word Spotify karaoke lyrics with parallel 13-site racing.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
