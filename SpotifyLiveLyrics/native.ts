@@ -8,7 +8,18 @@ interface NativeLyricsResponse {
 
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4000): Promise<any> {
+function makeUrl(origin: string, path: string, params?: Record<string, string>): string {
+    const u = new URL(origin);
+    u.pathname = path;
+    if (params) {
+        for (const [k, v] of Object.entries(params)) {
+            u.searchParams.set(k, v);
+        }
+    }
+    return u.toString();
+}
+
+async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4500): Promise<any> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -29,7 +40,7 @@ async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4000): Pro
     }
 }
 
-async function fetchText(url: string, init?: RequestInit, timeoutMs = 4000): Promise<string | null> {
+async function fetchText(url: string, init?: RequestInit, timeoutMs = 4500): Promise<string | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -53,8 +64,13 @@ async function fetchText(url: string, init?: RequestInit, timeoutMs = 4000): Pro
 async function fetchSpotifyOfficial(trackId: string, spDc: string): Promise<NativeLyricsResponse | null> {
     if (!trackId || !spDc.trim()) return null;
 
+    const tokenUrl = makeUrl("https://spotify.com", "/get_access_token", {
+        reason: "transport",
+        productType: "web_player",
+    });
+
     const tokenData = await fetchJson(
-        "https://spotify.com",
+        tokenUrl,
         {
             headers: {
                 Cookie: `sp_dc=${spDc.trim()}`,
@@ -67,8 +83,18 @@ async function fetchSpotifyOfficial(trackId: string, spDc: string): Promise<Nati
     const accessToken = tokenData?.accessToken;
     if (!accessToken) return null;
 
+    const lyricsUrl = makeUrl(
+        "https://spotify.com",
+        `/color-lyrics/v2/track/${encodeURIComponent(trackId)}`,
+        {
+            format: "json",
+            vocalRemoval: "false",
+            market: "from_token",
+        }
+    );
+
     const lyricsData = await fetchJson(
-        `https://spotify.com{encodeURIComponent(trackId)}?format=json&vocalRemoval=false&market=from_token`,
+        lyricsUrl,
         {
             headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -108,10 +134,13 @@ async function fetchSpotifyOfficial(trackId: string, spDc: string): Promise<Nati
 
 async function fetchLrclib(title: string, artist: string): Promise<NativeLyricsResponse | null> {
     const q = `${title} ${artist}`.trim();
-    const list = await fetchJson(`https://lrclib.net{encodeURIComponent(q)}`, undefined, 4000);
+    const url = makeUrl("https://lrclib.net", "/api/search", { q });
+    const list = await fetchJson(url, undefined, 4500);
     if (!Array.isArray(list) || list.length === 0) return null;
 
-    const syncedMatch = list.find((item: any) => !item.instrumental && typeof item.syncedLyrics === "string" && item.syncedLyrics.trim().length > 0);
+    const syncedMatch = list.find(
+        (item: any) => !item.instrumental && typeof item.syncedLyrics === "string" && item.syncedLyrics.trim().length > 0
+    );
     if (syncedMatch) {
         return {
             syncedLrc: syncedMatch.syncedLyrics,
@@ -120,7 +149,9 @@ async function fetchLrclib(title: string, artist: string): Promise<NativeLyricsR
         };
     }
 
-    const plainMatch = list.find((item: any) => !item.instrumental && typeof item.plainLyrics === "string" && item.plainLyrics.trim().length > 0);
+    const plainMatch = list.find(
+        (item: any) => !item.instrumental && typeof item.plainLyrics === "string" && item.plainLyrics.trim().length > 0
+    );
     if (plainMatch) {
         return {
             syncedLrc: null,
@@ -134,28 +165,43 @@ async function fetchLrclib(title: string, artist: string): Promise<NativeLyricsR
 
 async function fetchNetease(title: string, artist: string): Promise<NativeLyricsResponse | null> {
     const query = `${title} ${artist}`.trim();
+    const searchUrl = makeUrl("https://163.com", "/api/search/get", {
+        s: query,
+        type: "1",
+        offset: "0",
+        total: "true",
+        limit: "5",
+    });
+
     const search = await fetchJson(
-        `https://163.com{encodeURIComponent(query)}&type=1&offset=0&total=true&limit=5`,
+        searchUrl,
         {
             headers: {
                 Referer: "https://163.com",
             },
         },
-        4000
+        4500
     );
 
     const songs = search?.result?.songs;
     if (!Array.isArray(songs) || songs.length === 0) return null;
 
     for (const song of songs.slice(0, 3)) {
+        const lyricUrl = makeUrl("https://163.com", "/api/song/lyric", {
+            id: String(song.id),
+            lv: "1",
+            kv: "1",
+            tv: "-1",
+        });
+
         const lrcData = await fetchJson(
-            `https://163.com{song.id}&lv=1&kv=1&tv=-1`,
+            lyricUrl,
             {
                 headers: {
                     Referer: "https://163.com",
                 },
             },
-            3500
+            4000
         );
 
         const rawLrc: string | undefined = lrcData?.lrc?.lyric;
@@ -174,23 +220,32 @@ async function fetchNetease(title: string, artist: string): Promise<NativeLyrics
 
 async function fetchKugou(title: string, artist: string): Promise<NativeLyricsResponse | null> {
     const keyword = `${title} ${artist}`.trim();
-    const search = await fetchJson(
-        `http://kugou.com{encodeURIComponent(keyword)}&duration=&hash=`,
-        undefined,
-        3500
-    );
+    const searchUrl = makeUrl("http://kugou.com", "/search", {
+        ver: "1",
+        man: "yes",
+        client: "pc",
+        keyword,
+        duration: "",
+        hash: "",
+    });
 
+    const search = await fetchJson(searchUrl, undefined, 4000);
     const candidates = search?.candidates;
     if (!Array.isArray(candidates) || candidates.length === 0) return null;
 
     const top = candidates[0];
-    const dl = await fetchJson(
-        `http://kugou.com{top.id}&accesskey=${top.accesskey}&fmt=lrc&charset=utf8`,
-        undefined,
-        3500
-    );
+    const dlUrl = makeUrl("http://kugou.com", "/download", {
+        ver: "1",
+        client: "pc",
+        id: String(top.id),
+        accesskey: String(top.accesskey),
+        fmt: "lrc",
+        charset: "utf8",
+    });
 
+    const dl = await fetchJson(dlUrl, undefined, 4000);
     if (!dl?.content) return null;
+
     try {
         const decoded = Buffer.from(dl.content, "base64").toString("utf8");
         if (/\[\d{1,3}:\d{2}/.test(decoded)) {
@@ -207,7 +262,8 @@ async function fetchKugou(title: string, artist: string): Promise<NativeLyricsRe
 
 async function fetchGenius(title: string, artist: string): Promise<NativeLyricsResponse | null> {
     const q = `${title} ${artist}`.trim();
-    const search = await fetchJson(`https://genius.com{encodeURIComponent(q)}`, undefined, 4000);
+    const searchUrl = makeUrl("https://genius.com", "/api/search/multi", { q });
+    const search = await fetchJson(searchUrl, undefined, 4500);
     const sections = search?.response?.sections;
     if (!Array.isArray(sections)) return null;
 
@@ -271,7 +327,6 @@ export async function searchNativeLyrics(
         return (await fetchGenius(title, artist)) || (artist ? await fetchGenius(title, "") : null);
     }
 
-    // Auto mode: run all synced sources in parallel first (including title-only for covers)
     const syncedTasks: Promise<NativeLyricsResponse | null>[] = [
         fetchLrclib(title, artist),
         fetchNetease(title, artist),
@@ -289,12 +344,10 @@ export async function searchNativeLyrics(
 
     const syncedResults = await Promise.all(syncedTasks);
 
-    // Pick highest priority real synced result
     for (const res of syncedResults) {
         if (res?.syncedLrc) return res;
     }
 
-    // Fallback to plain lyrics if no synced lyrics exist anywhere
     for (const res of syncedResults) {
         if (res?.plain) return res;
     }
