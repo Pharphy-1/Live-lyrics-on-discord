@@ -1,14 +1,15 @@
 import { definePluginSettings } from "@api/Settings";
-import { ErrorBoundary } from "@components/index";
 import definePlugin, { OptionType } from "@utils/types";
 import { findByPropsLazy } from "@webpack";
+import * as WebpackCommon from "@webpack/common";
 import { React, useEffect, useState } from "@webpack/common";
 
 const PresenceStore = findByPropsLazy("getActivities", "getState");
 const UserStore = findByPropsLazy("getCurrentUser", "getUser");
+const ReactDOMClientLazy = findByPropsLazy("createRoot", "hydrateRoot");
 
 interface LyricLine {
-    time: number; // in milliseconds
+    time: number;
     text: string;
 }
 
@@ -22,15 +23,15 @@ interface TrackInfo {
 }
 
 const settings = definePluginSettings({
-    showWidget: {
-        type: OptionType.BOOLEAN,
-        description: "Show the floating live lyrics window when listening to Spotify",
-        default: true,
-    },
     timeOffsetMs: {
         type: OptionType.NUMBER,
         description: "Lyrics sync offset in milliseconds (positive = earlier, negative = later)",
         default: 0,
+    },
+    buttonLeftPx: {
+        type: OptionType.NUMBER,
+        description: "Horizontal position (left in px) of the top-left toggle button",
+        default: 150,
     },
 });
 
@@ -136,25 +137,21 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
     };
 }
 
-function LyricsOverlay() {
-    const { showWidget, timeOffsetMs } = settings.use(["showWidget", "timeOffsetMs"]);
+function FloatingLyricsDock() {
+    const { timeOffsetMs, buttonLeftPx } = settings.use(["timeOffsetMs", "buttonLeftPx"]);
+    const [isOpen, setIsOpen] = useState<boolean>(false);
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [syncedLines, setSyncedLines] = useState<LyricLine[]>([]);
     const [plainLyrics, setPlainLyrics] = useState<string | null>(null);
     const [source, setSource] = useState<string>("");
     const [loading, setLoading] = useState<boolean>(false);
     const [activeIndex, setActiveIndex] = useState<number>(-1);
-    const [minimized, setMinimized] = useState<boolean>(false);
 
-    // Dragging state
-    const [pos, setPos] = useState({ x: 24, y: 80 });
+    const [pos, setPos] = useState({ x: 150, y: 46 });
     const [dragging, setDragging] = useState(false);
     const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
 
-    // Poll Spotify presence & update active lyric line
     useEffect(() => {
-        if (!showWidget) return;
-
         const interval = setInterval(() => {
             const current = getCurrentSpotifyTrack();
             setTrack(prev => {
@@ -180,9 +177,8 @@ function LyricsOverlay() {
         }, 250);
 
         return () => clearInterval(interval);
-    }, [showWidget, syncedLines, timeOffsetMs]);
+    }, [syncedLines, timeOffsetMs]);
 
-    // Fetch lyrics whenever the song changes
     useEffect(() => {
         if (!track) {
             setSyncedLines([]);
@@ -210,7 +206,6 @@ function LyricsOverlay() {
         };
     }, [track?.syncId]);
 
-    // Window drag handlers
     useEffect(() => {
         if (!dragging) return;
         const onMove = (e: MouseEvent) => {
@@ -229,150 +224,240 @@ function LyricsOverlay() {
         };
     }, [dragging, dragOffset]);
 
-    if (!showWidget || !track) return null;
-
     return (
-        <div
-            style={{
-                position: "fixed",
-                left: `${pos.x}px`,
-                top: `${pos.y}px`,
-                width: "320px",
-                backgroundColor: "var(--background-floating, #18191c)",
-                border: "1px solid var(--background-modifier-accent, #2f3136)",
-                borderRadius: "10px",
-                boxShadow: "0 8px 24px rgba(0, 0, 0, 0.45)",
-                zIndex: 9999,
-                color: "var(--text-normal, #dcddde)",
-                fontFamily: "var(--font-primary)",
-                overflow: "hidden",
-                userSelect: "none",
-            }}
-        >
-            {/* Header (Draggable) */}
-            <div
-                onMouseDown={e => {
-                    setDragging(true);
-                    setDragOffset({ x: e.clientX - pos.x, y: e.clientY - pos.y });
-                }}
+        <>
+            <button
+                onClick={() => setIsOpen(o => !o)}
+                title={track ? `Lyrics: ${track.title} - ${track.artist.replace(/;/g, ",")}` : "Live Lyrics (Not playing Spotify)"}
                 style={{
-                    padding: "10px 12px",
-                    backgroundColor: "var(--background-secondary, #202225)",
+                    position: "fixed",
+                    top: "8px",
+                    left: `${buttonLeftPx}px`,
+                    zIndex: 999999,
+                    height: "26px",
+                    padding: "0 10px",
+                    borderRadius: "6px",
+                    border: "none",
+                    backgroundColor: isOpen ? "#1DB954" : "#5865F2",
+                    color: "#ffffff",
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: "pointer",
                     display: "flex",
                     alignItems: "center",
-                    justifyContent: "space-between",
-                    cursor: "grab",
-                    borderBottom: minimized ? "none" : "1px solid var(--background-modifier-accent)",
-                }}
+                    gap: "6px",
+                    boxShadow: "0 2px 6px rgba(0, 0, 0, 0.35)",
+                    WebkitAppRegion: "no-drag",
+                } as React.CSSProperties}
             >
-                <div style={{ overflow: "hidden", paddingRight: "8px" }}>
-                    <div style={{ fontWeight: 700, fontSize: "13px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", color: "#1DB954" }}>
-                        {track.title}
-                    </div>
-                    <div style={{ fontSize: "11px", color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {track.artist.replace(/;/g, ",")}
-                    </div>
-                </div>
-                <button
-                    onClick={() => setMinimized(m => !m)}
+                <span
                     style={{
-                        background: "transparent",
-                        border: "none",
-                        color: "var(--interactive-normal)",
-                        cursor: "pointer",
-                        fontSize: "14px",
-                        fontWeight: "bold",
-                        padding: "2px 6px",
+                        width: "7px",
+                        height: "7px",
+                        borderRadius: "50%",
+                        backgroundColor: track ? "#23a55a" : "#80848e",
+                        border: "1px solid rgba(255,255,255,0.6)",
+                        flexShrink: 0,
                     }}
-                    title={minimized ? "Expand" : "Minimize"}
-                >
-                    {minimized ? "+" : "—"}
-                </button>
-            </div>
+                />
+                <span>Lyrics</span>
+            </button>
 
-            {/* Lyrics Body */}
-            {!minimized && (
+            {isOpen && (
                 <div
                     style={{
-                        padding: "14px 12px",
-                        maxHeight: "220px",
-                        overflowY: "auto",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "8px",
-                        textAlign: "center",
+                        position: "fixed",
+                        left: `${pos.x}px`,
+                        top: `${pos.y}px`,
+                        width: "320px",
+                        backgroundColor: "var(--background-floating, #18191c)",
+                        border: "1px solid var(--background-modifier-accent, #2f3136)",
+                        borderRadius: "10px",
+                        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.45)",
+                        zIndex: 999998,
+                        color: "var(--text-normal, #dcddde)",
+                        fontFamily: "var(--font-primary)",
+                        overflow: "hidden",
+                        userSelect: "none",
                     }}
                 >
-                    {loading && <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>Searching lyrics...</div>}
-
-                    {!loading && syncedLines.length > 0 && (
-                        <>
-                            {syncedLines.slice(Math.max(0, activeIndex - 1), Math.max(4, activeIndex + 3)).map((line, i) => {
-                                const realIdx = Math.max(0, activeIndex - 1) + i;
-                                const isCurrent = realIdx === activeIndex;
-                                return (
-                                    <div
-                                        key={`${line.time}-${realIdx}`}
-                                        style={{
-                                            fontSize: isCurrent ? "15px" : "12.5px",
-                                            fontWeight: isCurrent ? 700 : 400,
-                                            color: isCurrent ? "#ffffff" : "var(--text-muted)",
-                                            transform: isCurrent ? "scale(1.03)" : "scale(1)",
-                                            transition: "all 0.2s ease",
-                                            lineHeight: 1.35,
-                                        }}
-                                    >
-                                        {line.text}
-                                    </div>
-                                );
-                            })}
-                        </>
-                    )}
-
-                    {!loading && syncedLines.length === 0 && plainLyrics && (
-                        <div style={{ fontSize: "12.5px", whiteSpace: "pre-wrap", textAlign: "left", lineHeight: 1.45, color: "var(--text-normal)" }}>
-                            {plainLyrics}
+                    <div
+                        onMouseDown={e => {
+                            setDragging(true);
+                            setDragOffset({ x: e.clientX - pos.x, y: e.clientY - pos.y });
+                        }}
+                        style={{
+                            padding: "10px 12px",
+                            backgroundColor: "var(--background-secondary, #202225)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            cursor: "grab",
+                            borderBottom: "1px solid var(--background-modifier-accent)",
+                        }}
+                    >
+                        <div style={{ overflow: "hidden", paddingRight: "8px" }}>
+                            <div
+                                style={{
+                                    fontWeight: 700,
+                                    fontSize: "13px",
+                                    whiteSpace: "nowrap",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    color: track ? "#1DB954" : "var(--text-normal)",
+                                }}
+                            >
+                                {track ? track.title : "Live Lyrics"}
+                            </div>
+                            <div
+                                style={{
+                                    fontSize: "11px",
+                                    color: "var(--text-muted)",
+                                    whiteSpace: "nowrap",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                }}
+                            >
+                                {track ? track.artist.replace(/;/g, ",") : "Waiting for Spotify..."}
+                            </div>
                         </div>
-                    )}
+                        <button
+                            onClick={() => setIsOpen(false)}
+                            style={{
+                                background: "transparent",
+                                border: "none",
+                                color: "var(--interactive-normal)",
+                                cursor: "pointer",
+                                fontSize: "16px",
+                                lineHeight: 1,
+                                padding: "2px 4px",
+                                flexShrink: 0,
+                            }}
+                            title="Close"
+                        >
+                            ✕
+                        </button>
+                    </div>
 
-                    {!loading && syncedLines.length === 0 && !plainLyrics && (
-                        <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>
-                            No lyrics found on LRCLIB or lyrics.ovh.
-                        </div>
-                    )}
+                    <div
+                        style={{
+                            padding: "14px 12px",
+                            maxHeight: "230px",
+                            overflowY: "auto",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "8px",
+                            textAlign: "center",
+                        }}
+                    >
+                        {!track && (
+                            <div style={{ color: "var(--text-muted)", fontSize: "13px", padding: "12px 0" }}>
+                                Play a song on Spotify (with Discord status enabled) to load live lyrics.
+                            </div>
+                        )}
 
-                    {!loading && source !== "None" && (
-                        <div style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "6px", opacity: 0.7 }}>
-                            Source: {source}
-                        </div>
-                    )}
+                        {track && loading && (
+                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>Searching lyrics...</div>
+                        )}
+
+                        {track && !loading && syncedLines.length > 0 && (
+                            <>
+                                {syncedLines.slice(Math.max(0, activeIndex - 1), Math.max(4, activeIndex + 3)).map((line, i) => {
+                                    const realIdx = Math.max(0, activeIndex - 1) + i;
+                                    const isCurrent = realIdx === activeIndex;
+                                    return (
+                                        <div
+                                            key={`${line.time}-${realIdx}`}
+                                            style={{
+                                                fontSize: isCurrent ? "15px" : "12.5px",
+                                                fontWeight: isCurrent ? 700 : 400,
+                                                color: isCurrent ? "#ffffff" : "var(--text-muted)",
+                                                transform: isCurrent ? "scale(1.03)" : "scale(1)",
+                                                transition: "all 0.2s ease",
+                                                lineHeight: 1.35,
+                                            }}
+                                        >
+                                            {line.text}
+                                        </div>
+                                    );
+                                })}
+                            </>
+                        )}
+
+                        {track && !loading && syncedLines.length === 0 && plainLyrics && (
+                            <div
+                                style={{
+                                    fontSize: "12.5px",
+                                    whiteSpace: "pre-wrap",
+                                    textAlign: "left",
+                                    lineHeight: 1.45,
+                                    color: "var(--text-normal)",
+                                }}
+                            >
+                                {plainLyrics}
+                            </div>
+                        )}
+
+                        {track && !loading && syncedLines.length === 0 && !plainLyrics && (
+                            <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>
+                                No lyrics found on LRCLIB or lyrics.ovh.
+                            </div>
+                        )}
+
+                        {track && !loading && source !== "None" && (
+                            <div style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "6px", opacity: 0.7 }}>
+                                Source: {source}
+                            </div>
+                        )}
+                    </div>
                 </div>
             )}
-        </div>
+        </>
     );
 }
 
+let container: HTMLDivElement | null = null;
+let root: any = null;
+
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Displays live synced lyrics for your Spotify track using LRCLIB with automatic fallback sources.",
+    description: "Adds a floating, draggable live lyrics window toggled from the top-left bar.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
-    renderOverlay() {
-        return (
-            <ErrorBoundary noop>
-                <LyricsOverlay />
-            </ErrorBoundary>
-        );
+    start() {
+        document.getElementById("vc-floating-lyrics-dock")?.remove();
+        container = document.createElement("div");
+        container.id = "vc-floating-lyrics-dock";
+        const target = document.getElementById("app-mount") || document.body;
+        target.appendChild(container);
+
+        const anyCommon = WebpackCommon as any;
+        const createRootFn =
+            anyCommon.createRoot ||
+            anyCommon.ReactDOMClient?.createRoot ||
+            anyCommon.ReactDOM?.createRoot ||
+            ReactDOMClientLazy?.createRoot;
+
+        if (typeof createRootFn === "function") {
+            root = createRootFn(container);
+            root.render(<FloatingLyricsDock />);
+        } else if (typeof anyCommon.ReactDOM?.render === "function") {
+            anyCommon.ReactDOM.render(<FloatingLyricsDock />, container);
+        } else {
+            throw new Error("Could not locate React createRoot or render in Discord");
+        }
     },
 
-    patches: [
-        {
-            find: "AppSkeleton",
-            replacement: {
-                match: /return.{0,60}AppSkeleton.{0,100}\)/,
-                replace: "$self.renderOverlay(),$&",
-            },
-        },
-    ],
+    stop() {
+        const anyCommon = WebpackCommon as any;
+        if (root) {
+            root.unmount();
+            root = null;
+        } else if (container && typeof anyCommon.ReactDOM?.unmountComponentAtNode === "function") {
+            anyCommon.ReactDOM.unmountComponentAtNode(container);
+        }
+        container?.remove();
+        container = null;
+    },
 });
