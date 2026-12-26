@@ -34,7 +34,8 @@ interface LyricsResult {
 const lyricsCache = new Map<string, LyricsResult>();
 
 const SOURCES = [
-    { id: "auto", label: "Auto (12 Sites)" },
+    { id: "auto", label: "Auto (All 13)" },
+    { id: "spotify", label: "Spotify (Official)" },
     { id: "lrclib", label: "LRCLIB (Synced)" },
     { id: "netease", label: "NetEase (Synced)" },
     { id: "qqmusic", label: "QQ Music (Synced)" },
@@ -50,6 +51,11 @@ const SOURCES = [
 ];
 
 const settings = definePluginSettings({
+    spotifySpDcCookie: {
+        type: OptionType.STRING,
+        description: "Optional: Paste your Spotify 'sp_dc' cookie from spotify.com to unlock official Spotify lyrics",
+        default: "",
+    },
     timeOffsetMs: {
         type: OptionType.NUMBER,
         description: "Lyrics sync offset in milliseconds (positive = earlier, negative = later)",
@@ -119,7 +125,6 @@ function parseLRC(lrc: string): LyricLine[] {
     return lines.sort((a, b) => a.time - b.time);
 }
 
-// Generates timed lines from plain lyrics when a track only has unsynced text
 function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[] {
     const rawLines = plain
         .split(/\r?\n/)
@@ -128,7 +133,6 @@ function estimateSyncedFromPlain(plain: string, durationMs: number): LyricLine[]
 
     if (rawLines.length === 0 || durationMs <= 0) return [];
 
-    // Leave ~6% intro and ~5% outro padding so lyrics track naturally
     const startPad = durationMs * 0.06;
     const usableDuration = durationMs * 0.89;
     const step = usableDuration / rawLines.length;
@@ -243,9 +247,11 @@ async function resolveAllLyrics(
     album: string,
     durationSec: number,
     preferredSource: string,
+    spotifyTrackId: string,
+    spotifySpDc: string,
     bypassCache = false
 ): Promise<LyricsResult> {
-    const cacheKey = `${preferredSource}:${title.toLowerCase()}:${artist.toLowerCase()}`;
+    const cacheKey = `${preferredSource}:${spotifyTrackId}:${title.toLowerCase()}:${artist.toLowerCase()}`;
     if (!bypassCache && lyricsCache.has(cacheKey)) {
         return lyricsCache.get(cacheKey)!;
     }
@@ -259,7 +265,22 @@ async function resolveAllLyrics(
     } else if (preferredSource === "lyricsovh") {
         result = await fetchDirectLyricsOvh(title, artist);
     } else if (preferredSource === "auto") {
-        result = await fetchDirectLrclib(title, artist, album, durationSec);
+        if (spotifyTrackId && spotifySpDc.trim() && Native?.searchNativeLyrics) {
+            try {
+                const spRes = await Native.searchNativeLyrics(title, artist, "spotify", spotifyTrackId, spotifySpDc);
+                if (spRes?.syncedLrc || spRes?.plain) {
+                    result = {
+                        synced: spRes.syncedLrc ? parseLRC(spRes.syncedLrc) : [],
+                        plain: spRes.plain,
+                        source: spRes.source,
+                    };
+                }
+            } catch {}
+        }
+
+        if (!result) {
+            result = await fetchDirectLrclib(title, artist, album, durationSec);
+        }
 
         if (!result) {
             const fallbackRacers: Promise<LyricsResult | null>[] = [
@@ -269,7 +290,7 @@ async function resolveAllLyrics(
 
             if (Native?.searchNativeLyrics) {
                 fallbackRacers.push(
-                    Native.searchNativeLyrics(title, artist, "auto")
+                    Native.searchNativeLyrics(title, artist, "auto", "", "")
                         .then(nativeRes =>
                             nativeRes?.syncedLrc || nativeRes?.plain
                                 ? {
@@ -287,7 +308,7 @@ async function resolveAllLyrics(
         }
     } else if (Native?.searchNativeLyrics) {
         try {
-            const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource);
+            const nativeRes = await Native.searchNativeLyrics(title, artist, preferredSource, spotifyTrackId, spotifySpDc);
             if (nativeRes?.syncedLrc || nativeRes?.plain) {
                 result = {
                     synced: nativeRes.syncedLrc ? parseLRC(nativeRes.syncedLrc) : [],
@@ -298,7 +319,12 @@ async function resolveAllLyrics(
         } catch {}
     }
 
-    const finalResult = result || { synced: [], plain: null, source: "None (Checked 12 sites)" };
+    const finalResult = result || {
+        synced: [],
+        plain: null,
+        source: preferredSource === "spotify" && !spotifySpDc.trim() ? "Set sp_dc cookie in Settings" : "None (Checked 13 sites)",
+    };
+
     if (finalResult.synced.length > 0 || finalResult.plain) {
         lyricsCache.set(cacheKey, finalResult);
     }
@@ -322,7 +348,7 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
     }
 
     return {
-        syncId: spotify.sync_id || `${spotify.details}-${spotify.state}`,
+        syncId: spotify.sync_id || "",
         title: spotify.details || "Unknown Track",
         artist: spotify.state || "Unknown Artist",
         album: spotify.assets?.large_text || "",
@@ -333,10 +359,11 @@ function getCurrentSpotifyTrack(): TrackInfo | null {
 }
 
 function FloatingLyricsDock() {
-    const { timeOffsetMs, buttonLeftPx, autoEstimatePlainSync } = settings.use([
+    const { timeOffsetMs, buttonLeftPx, autoEstimatePlainSync, spotifySpDcCookie } = settings.use([
         "timeOffsetMs",
         "buttonLeftPx",
         "autoEstimatePlainSync",
+        "spotifySpDcCookie",
     ]);
     const [isOpen, setIsOpen] = useState<boolean>(false);
     const [showSearch, setShowSearch] = useState<boolean>(false);
@@ -362,13 +389,14 @@ function FloatingLyricsDock() {
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
-    // Live playback clock + line tracker (runs every 150ms for crisp Spotify-like transitions)
     useEffect(() => {
         const interval = setInterval(() => {
             const current = getCurrentSpotifyTrack();
             setTrack(prev => {
                 if (!current) return null;
-                if (!prev || prev.syncId !== current.syncId || prev.start !== current.start) {
+                const prevKey = `${prev?.syncId}-${prev?.title}-${prev?.start}`;
+                const currKey = `${current.syncId}-${current.title}-${current.start}`;
+                if (!prev || prevKey !== currKey) {
                     setCustomQuery("");
                     setLocalOffsetMs(0);
                     return current;
@@ -397,7 +425,6 @@ function FloatingLyricsDock() {
         return () => clearInterval(interval);
     }, [syncedLines, totalOffset, customQuery]);
 
-    // Smoothly keep the active line centered in the Spotify-style lyric viewport
     useEffect(() => {
         const box = scrollBoxRef.current;
         const lineEl = activeLineRef.current;
@@ -407,7 +434,6 @@ function FloatingLyricsDock() {
         box.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
     }, [activeIndex]);
 
-    // Fetch lyrics when track or source changes
     useEffect(() => {
         if (!track && !customQuery.trim()) {
             setSyncedLines([]);
@@ -429,8 +455,18 @@ function FloatingLyricsDock() {
         const searchAlbum = track?.album || "";
         const durationMs = track ? Math.max(0, track.end - track.start) : 0;
         const durationSec = Math.round(durationMs / 1000);
+        const trackId = customQuery.trim() ? "" : track?.syncId || "";
 
-        resolveAllLyrics(searchTitle, searchArtist, searchAlbum, durationSec, preferredSource, reloadKey > 0)
+        resolveAllLyrics(
+            searchTitle,
+            searchArtist,
+            searchAlbum,
+            durationSec,
+            preferredSource,
+            trackId,
+            spotifySpDcCookie,
+            reloadKey > 0
+        )
             .then(result => {
                 if (cancelled) return;
 
@@ -460,7 +496,7 @@ function FloatingLyricsDock() {
         return () => {
             cancelled = true;
         };
-    }, [track?.syncId, preferredSource, reloadKey, autoEstimatePlainSync]);
+    }, [track?.syncId, track?.title, preferredSource, reloadKey, autoEstimatePlainSync, spotifySpDcCookie]);
 
     useEffect(() => {
         if (!dragging) return;
@@ -492,7 +528,6 @@ function FloatingLyricsDock() {
 
     return (
         <>
-            {/* Top-Left Pill Button with Live Active Lyric Preview */}
             <button
                 onClick={() => setIsOpen(o => !o)}
                 title={
@@ -547,7 +582,6 @@ function FloatingLyricsDock() {
                 </span>
             </button>
 
-            {/* Spotify-Style Floating Karaoke Player */}
             {isOpen && (
                 <div
                     style={{
@@ -566,7 +600,6 @@ function FloatingLyricsDock() {
                         backgroundColor: "#121316",
                     }}
                 >
-                    {/* Dynamic Blurred Album Backdrop */}
                     {track?.coverUrl && (
                         <div
                             style={{
@@ -584,7 +617,6 @@ function FloatingLyricsDock() {
                     )}
 
                     <div style={{ position: "relative", zIndex: 1 }}>
-                        {/* Draggable Header */}
                         <div
                             onMouseDown={e => {
                                 const tag = (e.target as HTMLElement).tagName;
@@ -726,7 +758,6 @@ function FloatingLyricsDock() {
                             </div>
                         </div>
 
-                        {/* Spotify Progress Bar */}
                         {track && !customQuery.trim() && (
                             <div style={{ padding: "0 14px", background: "rgba(0, 0, 0, 0.25)" }}>
                                 <div
@@ -763,7 +794,6 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
-                        {/* Collapsible Search & Source Drawer */}
                         {showSearch && (
                             <div
                                 style={{
@@ -835,7 +865,6 @@ function FloatingLyricsDock() {
                             </div>
                         )}
 
-                        {/* Spotify-Style Live Karaoke Scroll Area */}
                         <div
                             ref={scrollBoxRef}
                             style={{
@@ -877,7 +906,7 @@ function FloatingLyricsDock() {
                                                 title="Click to copy line"
                                                 style={{
                                                     fontSize: isCurrent ? "19px" : isNext ? "15.5px" : "14.5px",
-                                                    fontWeight: isCurrent ? 800 : isNext ? 600 : 600,
+                                                    fontWeight: isCurrent ? 800 : 600,
                                                     color: isCurrent
                                                         ? "#ffffff"
                                                         : isPast
@@ -925,7 +954,6 @@ function FloatingLyricsDock() {
                             )}
                         </div>
 
-                        {/* Footer with Sync Nudge Controls & Source */}
                         <div
                             style={{
                                 padding: "7px 14px",
@@ -984,7 +1012,7 @@ function FloatingLyricsDock() {
                             <span>
                                 {source && source !== "None"
                                     ? `${source}${isEstimatedSync ? " (Auto-Sync)" : ""}`
-                                    : "12 Sources Ready"}
+                                    : "13 Sources Ready"}
                             </span>
                         </div>
                     </div>
@@ -999,7 +1027,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Spotify-style floating live karaoke lyrics with dynamic album art backdrop, real-time line progression, and 12 sources.",
+    description: "Spotify-style floating live karaoke lyrics with official Spotify lyrics support + 12 fallback sources.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
