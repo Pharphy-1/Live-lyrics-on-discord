@@ -6,7 +6,6 @@ import { React, useEffect, useRef, useState } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.SpotifyLiveLyrics as PluginNative<typeof import("./native")>;
 
-const SpotifyStore = findByPropsLazy("getPlayerState", "track", "position");
 const PresenceStore = findByPropsLazy("getActivities", "getState");
 const UserStore = findByPropsLazy("getCurrentUser", "getUser");
 const ReactDOMClientLazy = findByPropsLazy("createRoot", "hydrateRoot");
@@ -338,7 +337,6 @@ async function fetchDirectLrclib(
             .catch(() => null)
     );
 
-    // Race and return the FIRST synced hit immediately
     return new Promise(resolve => {
         let pending = tasks.length;
         let fallback: LyricsResult | null = null;
@@ -386,7 +384,6 @@ async function fetchDirectLyricsOvh(title: string, artist: string): Promise<Lyri
     return null;
 }
 
-// Instant sub-300ms resolver: emits the VERY FIRST synced result the millisecond it arrives
 function streamAllLyrics(
     title: string,
     artist: string,
@@ -480,7 +477,6 @@ function streamAllLyrics(
             if (res && (res.synced.length > 0 || (res.plain && res.plain.length > 15))) {
                 if (!bestSoFar || res.quality > bestSoFar.quality) {
                     bestSoFar = res;
-                    // Emit ANY synced result immediately (quality >= 2), or plain fallback if all finished
                     if (bestSoFar.quality >= 2 || pending === 0) {
                         lyricsCache.set(cacheKey, bestSoFar);
                         onUpdate(bestSoFar, pending === 0 || bestSoFar.quality >= 3);
@@ -525,25 +521,25 @@ function streamAllLyrics(
     };
 }
 
-// Reads exact millisecond playback position directly from Vencord's internal SpotifyStore first,
-// falling back to PresenceStore if SpotifyStore isn't active.
 function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPlaying: boolean; mode: "spotify-store" | "presence" } | null {
-    const storeTrack = SpotifyStore?.track;
-    if (storeTrack && storeTrack.id) {
-        const isPlaying = Boolean(SpotifyStore.isPlaying);
-        const posMs = typeof SpotifyStore.position === "number" ? SpotifyStore.position : 0;
-        const durationMs = Number(storeTrack.duration) || 0;
-        const artists = Array.isArray(storeTrack.artists)
-            ? storeTrack.artists.map((a: any) => a.name).join("; ")
-            : storeTrack.artist || "Unknown Artist";
-        const coverUrl = storeTrack.album?.image?.url || null;
+    // 1. Check Vencord's built-in SpotifyControls store safely if enabled
+    const scPlugin = (window as any).Vencord?.Plugins?.plugins?.SpotifyControls;
+    const store = scPlugin?.SpotifyStore;
+    if (store?.track?.id) {
+        const isPlaying = Boolean(store.isPlaying);
+        const posMs = typeof store.position === "number" ? store.position : 0;
+        const durationMs = Number(store.track.duration) || 0;
+        const artists = Array.isArray(store.track.artists)
+            ? store.track.artists.map((a: any) => a.name).join("; ")
+            : store.track.artist || "Unknown Artist";
+        const coverUrl = store.track.album?.image?.url || null;
 
         return {
             track: {
-                syncId: storeTrack.id,
-                title: storeTrack.name || "Unknown Track",
+                syncId: store.track.id,
+                title: store.track.name || "Unknown Track",
                 artist: artists,
-                album: storeTrack.album?.name || "",
+                album: store.track.album?.name || "",
                 coverUrl,
                 durationMs,
             },
@@ -553,6 +549,7 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
         };
     }
 
+    // 2. Fallback to Discord PresenceStore
     const userId = UserStore?.getCurrentUser?.()?.id;
     if (!userId || !PresenceStore?.getActivities) return null;
 
@@ -620,7 +617,6 @@ function FloatingLyricsDock() {
 
     const totalOffset = timeOffsetMs + localOffsetMs;
 
-    // 60fps requestAnimationFrame loop locked directly to SpotifyStore.position
     useEffect(() => {
         let rafId: number;
 
@@ -1330,7 +1326,7 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore.",
+    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyControls & Presence.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
 
