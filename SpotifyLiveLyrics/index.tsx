@@ -124,12 +124,43 @@ const settings = definePluginSettings({
         default: 1.0,
         stickToMarkers: false,
     },
+    rendezvousWaltzSpriteUrl: {
+        type: OptionType.STRING,
+        description: "Exclusive to Mili - Rendezvous: Image/GIF URL for the Meursault & Jeanne waltz sprite",
+        default: "",
+    },
+    rendezvousClashSpriteUrl: {
+        type: OptionType.STRING,
+        description: "Exclusive to Mili - Rendezvous: Image/GIF URL for the Meursault & Jeanne clash sprite",
+        default: "",
+    },
+    rendezvousSpriteScale: {
+        type: OptionType.SLIDER,
+        description: "Size scale for the Rendezvous waltz & clash sprites",
+        markers: [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
+        default: 1.0,
+        stickToMarkers: false,
+    },
     autoEstimatePlainSync: {
         type: OptionType.BOOLEAN,
         description: "Animate word-by-word on unsynced lyrics only when no synced source exists",
         default: true,
     },
 });
+
+function isRendezvousTrack(track: TrackInfo | null): boolean {
+    if (!track) return false;
+    const t = track.title.toLowerCase();
+    const a = track.artist.toLowerCase();
+    return t.includes("rendezvous") && a.includes("mili");
+}
+
+function getLineSungEndMs(line: LyricLine): number {
+    if (line.words.length > 0) {
+        return line.words[line.words.length - 1].endTime;
+    }
+    return Math.min(line.endTime, line.time + Math.max(900, line.text.length * 75));
+}
 
 function extractCoverPalette(coverUrl: string | null): Promise<CoverPalette> {
     if (!coverUrl) return Promise.resolve(DEFAULT_PALETTE);
@@ -684,6 +715,9 @@ function FloatingLyricsDock() {
         buttonLeftPx,
         minimizedScatterOverlay,
         minimizedOverlayScale,
+        rendezvousWaltzSpriteUrl,
+        rendezvousClashSpriteUrl,
+        rendezvousSpriteScale,
         autoEstimatePlainSync,
         spotifySpDcCookie,
     } = settings.use([
@@ -691,6 +725,9 @@ function FloatingLyricsDock() {
         "buttonLeftPx",
         "minimizedScatterOverlay",
         "minimizedOverlayScale",
+        "rendezvousWaltzSpriteUrl",
+        "rendezvousClashSpriteUrl",
+        "rendezvousSpriteScale",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
     ]);
@@ -726,6 +763,8 @@ function FloatingLyricsDock() {
 
     const totalOffset = timeOffsetMs + localOffsetMs;
     const scaleFactor = Math.max(0.4, minimizedOverlayScale || 1);
+    const spriteScaleFactor = Math.max(0.4, rendezvousSpriteScale || 1);
+    const showRendezvousStage = !isOpen && isRendezvousTrack(track);
 
     useEffect(() => {
         return () => {
@@ -893,6 +932,26 @@ function FloatingLyricsDock() {
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
     const currentLine = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex] : null;
 
+    // Clash at the end of every 2nd vocal lyric line during "Rendezvous"
+    const clashInfo = useMemo(() => {
+        if (!showRendezvousStage || !currentLine || currentLine.isInstrumental || activeIndex < 0) {
+            return { isClashing: false, burstKey: 0 };
+        }
+        let vocalCount = 0;
+        for (let i = 0; i <= activeIndex; i++) {
+            if (!syncedLines[i]?.isInstrumental) vocalCount++;
+        }
+        if (vocalCount > 0 && vocalCount % 2 === 0) {
+            const sungEnd = getLineSungEndMs(currentLine);
+            const clashStart = Math.max(currentLine.time, sungEnd - 220);
+            const clashEnd = Math.min(currentLine.endTime + 450, clashStart + 950);
+            if (elapsedMs >= clashStart && elapsedMs <= clashEnd) {
+                return { isClashing: true, burstKey: vocalCount };
+            }
+        }
+        return { isClashing: false, burstKey: 0 };
+    }, [showRendezvousStage, currentLine, activeIndex, syncedLines, elapsedMs]);
+
     const scatterLayout = useMemo(() => {
         if (!currentLine) return null;
         return buildScatteredLayout(currentLine, activeIndex, scaleFactor, occupiedYsRef.current);
@@ -1008,6 +1067,10 @@ function FloatingLyricsDock() {
         </div>
     );
 
+    const waltzUrl = rendezvousWaltzSpriteUrl.trim();
+    const clashUrl = rendezvousClashSpriteUrl.trim();
+    const activeSpriteUrl = clashInfo.isClashing && clashUrl ? clashUrl : waltzUrl || clashUrl;
+
     return (
         <>
             <style>{`
@@ -1066,6 +1129,50 @@ function FloatingLyricsDock() {
                         margin-top: -14px;
                     }
                 }
+                @keyframes pmRendezvousWaltz {
+                    0% {
+                        transform: translate(-50%, 0px) translateX(-70px) translateY(0px) rotate(-3deg);
+                    }
+                    25% {
+                        transform: translate(-50%, 0px) translateX(0px) translateY(-16px) rotate(1.5deg);
+                    }
+                    50% {
+                        transform: translate(-50%, 0px) translateX(70px) translateY(0px) rotate(3deg);
+                    }
+                    75% {
+                        transform: translate(-50%, 0px) translateX(0px) translateY(12px) rotate(-1.5deg);
+                    }
+                    100% {
+                        transform: translate(-50%, 0px) translateX(-70px) translateY(0px) rotate(-3deg);
+                    }
+                }
+                @keyframes pmRendezvousClash {
+                    0% {
+                        transform: translate(-50%, 0px) scale(0.88);
+                        filter: brightness(1.8) drop-shadow(0 0 26px rgba(255, 195, 75, 0.95));
+                    }
+                    18% {
+                        transform: translate(-50%, -10px) scale(1.18) rotate(-2deg);
+                        filter: brightness(1.5) drop-shadow(0 0 32px rgba(220, 45, 45, 0.95));
+                    }
+                    38% {
+                        transform: translate(-50%, 2px) scale(1.04) rotate(1.5deg);
+                    }
+                    100% {
+                        transform: translate(-50%, 0px) scale(1.0) rotate(0deg);
+                        filter: brightness(1) drop-shadow(0 6px 18px rgba(0, 0, 0, 0.85));
+                    }
+                }
+                @keyframes pmClashShockwave {
+                    0% {
+                        opacity: 0.95;
+                        transform: translate(-50%, -50%) scale(0.2);
+                    }
+                    100% {
+                        opacity: 0;
+                        transform: translate(-50%, -50%) scale(2.4);
+                    }
+                }
             `}</style>
 
             {!isOpen && minimizedScatterOverlay && track && (
@@ -1094,6 +1201,76 @@ function FloatingLyricsDock() {
                             `active-${track.syncId}-${activeIndex}`,
                             false
                         )}
+                </div>
+            )}
+
+            {/* Exclusive Mili - "Rendezvous" Meursault & Jeanne Waltz / Clash Stage */}
+            {showRendezvousStage && (
+                <div
+                    style={{
+                        position: "fixed",
+                        left: "50%",
+                        bottom: "36px",
+                        zIndex: 999991,
+                        pointerEvents: "none",
+                        userSelect: "none",
+                        animation: isPaused
+                            ? "none"
+                            : clashInfo.isClashing
+                              ? "pmRendezvousClash 0.75s cubic-bezier(0.22, 1, 0.36, 1) forwards"
+                              : "pmRendezvousWaltz 5.4s ease-in-out infinite",
+                    }}
+                >
+                    {clashInfo.isClashing && (
+                        <div
+                            key={`burst-${clashInfo.burstKey}`}
+                            style={{
+                                position: "absolute",
+                                left: "50%",
+                                top: "50%",
+                                width: `${Math.round(130 * spriteScaleFactor)}px`,
+                                height: `${Math.round(130 * spriteScaleFactor)}px`,
+                                borderRadius: "50%",
+                                border: "3px solid #f7d488",
+                                boxShadow: "0 0 28px rgba(220, 48, 48, 0.95), inset 0 0 20px rgba(247, 212, 136, 0.8)",
+                                animation: "pmClashShockwave 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards",
+                            }}
+                        />
+                    )}
+
+                    {activeSpriteUrl ? (
+                        <img
+                            src={activeSpriteUrl}
+                            alt={clashInfo.isClashing ? "Meursault & Jeanne Clash" : "Meursault & Jeanne Waltz"}
+                            style={{
+                                height: `${Math.round(180 * spriteScaleFactor)}px`,
+                                width: "auto",
+                                objectFit: "contain",
+                                filter: "drop-shadow(0 8px 20px rgba(0, 0, 0, 0.85))",
+                                display: "block",
+                            }}
+                        />
+                    ) : (
+                        <div
+                            style={{
+                                padding: "8px 16px",
+                                borderRadius: "999px",
+                                background: "rgba(18, 14, 16, 0.82)",
+                                border: `1px solid ${clashInfo.isClashing ? "#f7d488" : "rgba(212, 56, 44, 0.65)"}`,
+                                boxShadow: clashInfo.isClashing
+                                    ? "0 0 24px rgba(247, 212, 136, 0.8)"
+                                    : "0 4px 16px rgba(0, 0, 0, 0.75)",
+                                color: "#f7d488",
+                                fontFamily: "'Cinzel', 'Georgia', serif",
+                                fontSize: `${Math.round(13 * spriteScaleFactor)}px`,
+                                fontWeight: 700,
+                                letterSpacing: "0.06em",
+                                whiteSpace: "nowrap",
+                            }}
+                        >
+                            {clashInfo.isClashing ? "⚔ CLASH ⚔" : "♪ Waltz & Clash — Set Sprite URLs in Settings ♪"}
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -1403,7 +1580,6 @@ function FloatingLyricsDock() {
                                         Go
                                     </button>
                                 </div>
-
                                 <select
                                     value={preferredSource}
                                     onChange={e => setPreferredSource(e.target.value)}
@@ -1419,7 +1595,7 @@ function FloatingLyricsDock() {
                                     }}
                                 >
                                     {SOURCES.map(s => (
-                                        <option key={s.id} value={s.id} style={{ backgroundColor: "#18191c", color: "#fff" }}>
+                                        <option key={s.id} value={s.id}>
                                             Source: {s.label}
                                         </option>
                                     ))}
@@ -1431,31 +1607,29 @@ function FloatingLyricsDock() {
                             ref={scrollBoxRef}
                             style={{
                                 position: "relative",
-                                padding: "16px 20px",
-                                height: "280px",
+                                maxHeight: "320px",
+                                minHeight: "120px",
                                 overflowY: "auto",
+                                padding: "14px",
                                 display: "flex",
                                 flexDirection: "column",
-                                gap: "14px",
-                                textAlign: "left",
-                                scrollbarWidth: "none",
+                                gap: "10px",
                             }}
                         >
                             {!track && !customQuery.trim() && (
-                                <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
+                                <div style={{ textAlign: "center", opacity: 0.6, fontSize: "12.5px" }}>
                                     Play a track on Spotify to start live word-by-word lyrics.
                                 </div>
                             )}
 
                             {loading && (
-                                <div style={{ color: "rgba(255,255,255,0.7)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
+                                <div style={{ textAlign: "center", color: palette.accent, fontSize: "12.5px" }}>
                                     Syncing lyrics...
                                 </div>
                             )}
 
                             {!loading && syncedLines.length > 0 && (
                                 <>
-                                    <div style={{ height: "65px", flexShrink: 0 }} />
                                     {syncedLines.map((line, idx) => {
                                         const isCurrent = idx === activeIndex;
                                         const isNext = idx === activeIndex + 1;
@@ -1470,26 +1644,16 @@ function FloatingLyricsDock() {
                                                 title={isNote ? "Instrumental break" : "Click to copy line"}
                                                 style={{
                                                     fontSize: isNote
-                                                        ? isCurrent
-                                                            ? "21px"
-                                                            : "16px"
-                                                        : isCurrent
-                                                          ? "19px"
-                                                          : isNext
-                                                            ? "15.5px"
-                                                            : "14.5px",
+                                                        ? isCurrent ? "21px" : "16px"
+                                                        : isCurrent ? "19px" : isNext ? "15.5px" : "14.5px",
                                                     fontWeight: isCurrent ? 800 : 600,
                                                     color: isNote
                                                         ? isCurrent
                                                             ? palette.accent
-                                                            : isPast
-                                                              ? "rgba(255, 255, 255, 0.2)"
-                                                              : "rgba(255, 255, 255, 0.45)"
+                                                            : isPast ? "rgba(255, 255, 255, 0.2)" : "rgba(255, 255, 255, 0.45)"
                                                         : isPast
                                                           ? "rgba(255, 255, 255, 0.28)"
-                                                          : isNext
-                                                            ? "rgba(255, 255, 255, 0.65)"
-                                                            : "rgba(255, 255, 255, 0.42)",
+                                                          : isNext ? "rgba(255, 255, 255, 0.65)" : "rgba(255, 255, 255, 0.42)",
                                                     transform: isCurrent ? "translateX(4px)" : "translateX(0)",
                                                     transition: "transform 0.2s ease, font-size 0.18s ease",
                                                     lineHeight: 1.4,
@@ -1499,74 +1663,60 @@ function FloatingLyricsDock() {
                                                 }}
                                             >
                                                 {isNote ? (
-                                                    <span style={{ display: "inline-flex", gap: "10px" }}>
+                                                    <div style={{ display: "flex", gap: "8px" }}>
                                                         {["♪", "♫", "♪"].map((glyph, nIdx) => (
                                                             <span
                                                                 key={nIdx}
                                                                 style={{
                                                                     display: "inline-block",
-                                                                    textShadow: isCurrent ? `0 0 14px ${palette.glow}` : "none",
-                                                                    animation:
-                                                                        isCurrent && !isPaused
-                                                                            ? `vcDockNoteWave 1.5s ease-in-out ${nIdx * 0.25}s infinite`
-                                                                            : "none",
+                                                                    animation: isCurrent && !isPaused
+                                                                        ? `vcDockNoteWave 1.4s ease-in-out ${nIdx * 0.2}s infinite`
+                                                                        : "none",
                                                                 }}
                                                             >
                                                                 {glyph}
                                                             </span>
                                                         ))}
-                                                    </span>
+                                                    </div>
                                                 ) : isCurrent && line.words.length > 0 ? (
-                                                    <span>
+                                                    <div>
                                                         {line.words.map((wt, wIdx) => {
                                                             const sung = elapsedMs >= wt.time;
-                                                            const singingNow = elapsedMs >= wt.time && elapsedMs < wt.endTime;
+                                                            const singingNow = sung && elapsedMs < wt.endTime;
+
                                                             return (
                                                                 <span
                                                                     key={wIdx}
                                                                     style={{
-                                                                        color: sung ? "#ffffff" : "rgba(255, 255, 255, 0.36)",
-                                                                        textShadow: singingNow
-                                                                            ? `0 0 14px ${palette.glow}`
-                                                                            : sung
-                                                                              ? "0 1px 8px rgba(255, 255, 255, 0.25)"
-                                                                              : "none",
-                                                                        transition: "color 0.08s linear, text-shadow 0.08s linear",
+                                                                        color: singingNow
+                                                                            ? palette.accent
+                                                                            : sung ? "#ffffff" : "rgba(255, 255, 255, 0.38)",
+                                                                        textShadow: singingNow ? `0 0 12px ${palette.glow}` : "none",
+                                                                        transition: "color 0.12s ease",
                                                                     }}
                                                                 >
                                                                     {wt.word}{" "}
                                                                 </span>
                                                             );
                                                         })}
-                                                    </span>
+                                                    </div>
                                                 ) : (
                                                     line.text
                                                 )}
                                             </div>
                                         );
                                     })}
-                                    <div style={{ height: "80px", flexShrink: 0 }} />
                                 </>
                             )}
 
                             {!loading && syncedLines.length === 0 && plainLyrics && (
-                                <div
-                                    style={{
-                                        fontSize: "13.5px",
-                                        whiteSpace: "pre-wrap",
-                                        textAlign: "left",
-                                        lineHeight: 1.55,
-                                        color: "rgba(255, 255, 255, 0.92)",
-                                        userSelect: "text",
-                                        padding: "4px 0",
-                                    }}
-                                >
+                                <div style={{ whiteSpace: "pre-wrap", fontSize: "13px", lineHeight: 1.6, userSelect: "text" }}>
                                     {plainLyrics}
                                 </div>
                             )}
 
                             {!loading && syncedLines.length === 0 && !plainLyrics && (track || customQuery.trim()) && (
-                                <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px", margin: "auto", textAlign: "center" }}>
+                                <div style={{ textAlign: "center", opacity: 0.6, fontSize: "12.5px" }}>
                                     No lyrics found for this track.
                                 </div>
                             )}
@@ -1574,28 +1724,28 @@ function FloatingLyricsDock() {
 
                         <div
                             style={{
-                                padding: "7px 14px",
-                                background: "rgba(0, 0, 0, 0.35)",
-                                borderTop: "1px solid rgba(255, 255, 255, 0.08)",
                                 display: "flex",
                                 justifyContent: "space-between",
                                 alignItems: "center",
+                                gap: "8px",
+                                padding: "7px 12px",
                                 fontSize: "10px",
-                                color: "rgba(255, 255, 255, 0.55)",
+                                background: "rgba(0, 0, 0, 0.3)",
+                                borderTop: "1px solid rgba(255, 255, 255, 0.08)",
                             }}
                         >
-                            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "3px" }}>
                                 {syncedLines.length > 0 && (
                                     <>
                                         {[
-                                            { delta: -1000, label: "-1s", title: "Delay lyrics by 1s" },
-                                            { delta: -250, label: "-0.25s", title: "Delay lyrics by 0.25s" },
-                                            { delta: 250, label: "+0.25s", title: "Advance lyrics by 0.25s" },
-                                            { delta: 1000, label: "+1s", title: "Advance lyrics by 1s" },
+                                            { ms: -1000, label: "-1s", title: "Delay lyrics by 1s" },
+                                            { ms: -250, label: "-0.25s", title: "Delay lyrics by 0.25s" },
+                                            { ms: 250, label: "+0.25s", title: "Advance lyrics by 0.25s" },
+                                            { ms: 1000, label: "+1s", title: "Advance lyrics by 1s" },
                                         ].map(b => (
                                             <button
                                                 key={b.label}
-                                                onClick={() => setLocalOffsetMs(o => o + b.delta)}
+                                                onClick={() => setLocalOffsetMs(o => o + b.ms)}
                                                 title={b.title}
                                                 style={{
                                                     background: "rgba(255,255,255,0.1)",
@@ -1632,13 +1782,15 @@ function FloatingLyricsDock() {
                                         )}
                                     </>
                                 )}
-                                {copiedToast && <span style={{ color: palette.accent, fontWeight: 600 }}>✓ {copiedToast}</span>}
                             </div>
-                            <span>
+
+                            {copiedToast && <span style={{ color: palette.accent, fontWeight: 600 }}>✓ {copiedToast}</span>}
+
+                            <div style={{ opacity: 0.55, textAlign: "right" }}>
                                 {source && source !== "None"
                                     ? `${source}${isEstimatedSync ? " (Auto-Sync)" : ""}`
                                     : "Ready"}
-                            </span>
+                            </div>
                         </div>
                     </div>
                 </div>
