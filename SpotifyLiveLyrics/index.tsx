@@ -81,7 +81,7 @@ const DEFAULT_PALETTE: CoverPalette = {
 };
 
 const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
-const WALTZ_SECONDS = 8; // rest, travel, rest, travel back
+const WALTZ_SECONDS = 5.4; // one trip across and back
 const LINGER_DURATION_MS = 3200;
 const MAX_LINGERING_LINES = 4;
 const NOTE_GLYPHS = ["♪", "♫", "♬", "♩"];
@@ -1133,19 +1133,15 @@ function FloatingLyricsDock() {
                     }
                 }
                 @keyframes pmRendezvousWaltz {
-                    0%, 35%, 100% { transform: translate(calc(-50% - 70px), 0px); }
-                    50%, 85% { transform: translate(calc(-50% + 70px), 0px); }
+                    0%, 100% { transform: translate(-50%, 0px) translateX(-70px) translateY(0px) rotate(-3deg); }
+                    25% { transform: translate(-50%, 0px) translateX(0px) translateY(-16px) rotate(1.5deg); }
+                    50% { transform: translate(-50%, 0px) translateX(70px) translateY(0px) rotate(3deg); }
+                    75% { transform: translate(-50%, 0px) translateX(0px) translateY(12px) rotate(-1.5deg); }
                 }
                 @keyframes pmRendezvousFlip {
                     0% { transform: scaleX(1); }
-                    35% { transform: scaleX(-1); }
-                    38.75% { transform: scaleX(1); }
-                    42.5% { transform: scaleX(-1); }
-                    46.25% { transform: scaleX(1); }
-                    85% { transform: scaleX(-1); }
-                    88.75% { transform: scaleX(1); }
-                    92.5% { transform: scaleX(-1); }
-                    96.25%, 100% { transform: scaleX(1); }
+                    50% { transform: scaleX(-1); }
+                    100% { transform: scaleX(1); }
                 }
             `}</style>
 
@@ -1191,7 +1187,7 @@ function FloatingLyricsDock() {
                         transform: "translateX(-50%)",
                         animation: clashInfo.isClashing
                             ? "none"
-                            : `pmRendezvousWaltz ${WALTZ_SECONDS}s linear infinite`,
+                            : `pmRendezvousWaltz ${WALTZ_SECONDS}s ease-in-out infinite`,
                         animationPlayState: isPaused ? "paused" : "running",
                     }}
                 >
