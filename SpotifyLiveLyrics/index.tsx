@@ -51,6 +51,7 @@ interface ScatteredChar {
     scale: number;
     isSpace: boolean;
     isAccent: boolean;
+    waveDelaySec?: number;
 }
 
 interface ScatteredLineLayout {
@@ -81,6 +82,7 @@ const DEFAULT_PALETTE: CoverPalette = {
 
 const LINGER_DURATION_MS = 3200;
 const MAX_LINGERING_LINES = 4;
+const NOTE_GLYPHS = ["♪", "♫", "♬", "♩"];
 
 const lyricsCache = new Map<string, LyricsResult>();
 const paletteCache = new Map<string, CoverPalette>();
@@ -225,11 +227,11 @@ function buildScatteredLayout(
     const chars: ScatteredChar[] = [];
 
     const pickY = () => {
-        let bestCandidate = 14 + rand() * 68;
+        let bestCandidate = 16 + rand() * 64;
         let bestMinDist = -1;
 
         for (let attempt = 0; attempt < 12; attempt++) {
-            const candidate = 14 + rand() * 68;
+            const candidate = 16 + rand() * 64;
             if (occupiedYs.length === 0) return candidate;
             const minDist = Math.min(...occupiedYs.map(y => Math.abs(candidate - y)));
             if (minDist >= 14) return candidate;
@@ -242,18 +244,27 @@ function buildScatteredLayout(
     };
 
     if (line.isInstrumental) {
-        chars.push({
-            char: "♪",
-            appearTime: line.time,
-            xOffset: 0,
-            yOffset: 0,
-            rotate: (rand() - 0.5) * 10,
-            scale: 1.25,
-            isSpace: false,
-            isAccent: true,
-        });
+        const soloSpan = Math.max(2500, line.endTime - line.time);
+        const noteCount = soloSpan >= 12000 ? 5 : soloSpan >= 7000 ? 4 : 3;
+        const staggerStep = Math.min(900, Math.floor((soloSpan * 0.45) / noteCount));
+
+        for (let n = 0; n < noteCount; n++) {
+            const glyph = NOTE_GLYPHS[(n + Math.floor(rand() * NOTE_GLYPHS.length)) % NOTE_GLYPHS.length];
+            chars.push({
+                char: glyph,
+                appearTime: line.time + n * staggerStep,
+                xOffset: (n * 54 + (rand() - 0.5) * 20) * s,
+                yOffset: (rand() - 0.5) * 34 * s,
+                rotate: (rand() - 0.5) * 18,
+                scale: 1.05 + rand() * 0.35,
+                isSpace: false,
+                isAccent: n % 2 === 0,
+                waveDelaySec: Number((n * 0.42 + rand() * 0.25).toFixed(2)),
+            });
+        }
+
         return {
-            baseX: 25 + rand() * 50,
+            baseX: 16 + rand() * 46,
             baseY: pickY(),
             tilt: 0,
             chars,
@@ -357,7 +368,7 @@ function injectInstrumentalBreaks(lines: LyricLine[], trackDurationMs = 0): Lyri
         result.push({
             time: 0,
             endTime: lines[0].time,
-            text: "♪",
+            text: "♪ ♫ ♪",
             words: [],
             hasNativeWordSync: false,
             isInstrumental: true,
@@ -371,7 +382,7 @@ function injectInstrumentalBreaks(lines: LyricLine[], trackDurationMs = 0): Lyri
         if (isOnlyNote) {
             result.push({
                 ...line,
-                text: "♪",
+                text: "♪ ♫ ♪",
                 words: [],
                 isInstrumental: true,
             });
@@ -400,7 +411,7 @@ function injectInstrumentalBreaks(lines: LyricLine[], trackDurationMs = 0): Lyri
             result.push({
                 time: breakStart,
                 endTime: nextLineStart,
-                text: "♪",
+                text: "♪ ♫ ♪",
                 words: [],
                 hasNativeWordSync: false,
                 isInstrumental: true,
@@ -639,7 +650,7 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
         let coverUrl: string | null = null;
         const rawImg: string | undefined = spotify.assets?.large_image;
         if (rawImg?.startsWith("spotify:")) {
-            coverUrl = `https://scdn.co{rawImg.replace("spotify:", "")}`;
+            coverUrl = `https://i.scdn.co/image/${rawImg.replace("spotify:", "")}`;
         } else if (rawImg?.startsWith("http")) {
             coverUrl = rawImg;
         }
@@ -948,7 +959,8 @@ function FloatingLyricsDock() {
                 const isVisible = isFadingOut || elapsedMs >= c.appearTime;
                 if (!isVisible) return null;
 
-                const baseFontPx = line.isInstrumental ? 32 : c.isAccent ? 26 : 22;
+                const baseFontPx = line.isInstrumental ? 30 : c.isAccent ? 26 : 22;
+                const delaySec = c.waveDelaySec ?? 0;
 
                 return (
                     <span
@@ -981,9 +993,11 @@ function FloatingLyricsDock() {
                                 ? `translate(${c.xOffset}px, ${c.yOffset}px) rotate(${c.rotate}deg) scale(${c.scale})`
                                 : undefined,
                             animation: isFadingOut
-                                ? "none"
+                                ? line.isInstrumental
+                                    ? `pmNoteFloatWave 2.6s ease-in-out ${delaySec}s infinite`
+                                    : "none"
                                 : line.isInstrumental
-                                  ? "pmLetterSnap 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards, vcLyricsNotePulse 1.5s ease-in-out 0.32s infinite"
+                                  ? `pmLetterSnap 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards, pmNoteFloatWave 2.6s ease-in-out ${delaySec}s infinite`
                                   : "pmLetterSnap 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards",
                         } as React.CSSProperties}
                     >
@@ -997,9 +1011,26 @@ function FloatingLyricsDock() {
     return (
         <>
             <style>{`
-                @keyframes vcLyricsNotePulse {
-                    0%, 100% { opacity: 0.72; transform: scale(0.96); }
-                    50% { opacity: 1; transform: scale(1.08); }
+                @keyframes vcDockNoteWave {
+                    0%, 100% { transform: translateY(0px) rotate(-5deg); opacity: 0.78; }
+                    50% { transform: translateY(-4px) rotate(6deg); opacity: 1; }
+                }
+                @keyframes pmNoteFloatWave {
+                    0% {
+                        transform: translate(var(--tx), var(--ty)) rotate(calc(var(--rot) - 6deg)) scale(var(--sc));
+                    }
+                    25% {
+                        transform: translate(calc(var(--tx) + 12px), calc(var(--ty) - 12px)) rotate(calc(var(--rot) + 4deg)) scale(calc(var(--sc) * 1.04));
+                    }
+                    50% {
+                        transform: translate(calc(var(--tx) + 24px), var(--ty)) rotate(calc(var(--rot) - 4deg)) scale(var(--sc));
+                    }
+                    75% {
+                        transform: translate(calc(var(--tx) + 12px), calc(var(--ty) + 12px)) rotate(calc(var(--rot) + 6deg)) scale(calc(var(--sc) * 0.97));
+                    }
+                    100% {
+                        transform: translate(var(--tx), var(--ty)) rotate(calc(var(--rot) - 6deg)) scale(var(--sc));
+                    }
                 }
                 @keyframes pmLetterSnap {
                     0% {
@@ -1440,7 +1471,7 @@ function FloatingLyricsDock() {
                                                 style={{
                                                     fontSize: isNote
                                                         ? isCurrent
-                                                            ? "22px"
+                                                            ? "21px"
                                                             : "16px"
                                                         : isCurrent
                                                           ? "19px"
@@ -1468,17 +1499,22 @@ function FloatingLyricsDock() {
                                                 }}
                                             >
                                                 {isNote ? (
-                                                    <span
-                                                        style={{
-                                                            display: "inline-block",
-                                                            textShadow: isCurrent ? `0 0 14px ${palette.glow}` : "none",
-                                                            animation:
-                                                                isCurrent && !isPaused
-                                                                    ? "vcLyricsNotePulse 1.4s ease-in-out infinite"
-                                                                    : "none",
-                                                        }}
-                                                    >
-                                                        ♪
+                                                    <span style={{ display: "inline-flex", gap: "10px" }}>
+                                                        {["♪", "♫", "♪"].map((glyph, nIdx) => (
+                                                            <span
+                                                                key={nIdx}
+                                                                style={{
+                                                                    display: "inline-block",
+                                                                    textShadow: isCurrent ? `0 0 14px ${palette.glow}` : "none",
+                                                                    animation:
+                                                                        isCurrent && !isPaused
+                                                                            ? `vcDockNoteWave 1.5s ease-in-out ${nIdx * 0.25}s infinite`
+                                                                            : "none",
+                                                                }}
+                                                            >
+                                                                {glyph}
+                                                            </span>
+                                                        ))}
                                                     </span>
                                                 ) : isCurrent && line.words.length > 0 ? (
                                                     <span>
@@ -1551,66 +1587,29 @@ function FloatingLyricsDock() {
                             <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
                                 {syncedLines.length > 0 && (
                                     <>
-                                        <button
-                                            onClick={() => setLocalOffsetMs(o => o - 1000)}
-                                            title="Delay lyrics by 1s"
-                                            style={{
-                                                background: "rgba(255,255,255,0.1)",
-                                                border: "none",
-                                                borderRadius: "4px",
-                                                color: "#fff",
-                                                fontSize: "9.5px",
-                                                padding: "2px 4px",
-                                                cursor: "pointer",
-                                            }}
-                                        >
-                                            -1s
-                                        </button>
-                                        <button
-                                            onClick={() => setLocalOffsetMs(o => o - 250)}
-                                            title="Delay lyrics by 0.25s"
-                                            style={{
-                                                background: "rgba(255,255,255,0.1)",
-                                                border: "none",
-                                                borderRadius: "4px",
-                                                color: "#fff",
-                                                fontSize: "9.5px",
-                                                padding: "2px 4px",
-                                                cursor: "pointer",
-                                            }}
-                                        >
-                                            -0.25s
-                                        </button>
-                                        <button
-                                            onClick={() => setLocalOffsetMs(o => o + 250)}
-                                            title="Advance lyrics by 0.25s"
-                                            style={{
-                                                background: "rgba(255,255,255,0.1)",
-                                                border: "none",
-                                                borderRadius: "4px",
-                                                color: "#fff",
-                                                fontSize: "9.5px",
-                                                padding: "2px 4px",
-                                                cursor: "pointer",
-                                            }}
-                                        >
-                                            +0.25s
-                                        </button>
-                                        <button
-                                            onClick={() => setLocalOffsetMs(o => o + 1000)}
-                                            title="Advance lyrics by 1s"
-                                            style={{
-                                                background: "rgba(255,255,255,0.1)",
-                                                border: "none",
-                                                borderRadius: "4px",
-                                                color: "#fff",
-                                                fontSize: "9.5px",
-                                                padding: "2px 4px",
-                                                cursor: "pointer",
-                                            }}
-                                        >
-                                            +1s
-                                        </button>
+                                        {[
+                                            { delta: -1000, label: "-1s", title: "Delay lyrics by 1s" },
+                                            { delta: -250, label: "-0.25s", title: "Delay lyrics by 0.25s" },
+                                            { delta: 250, label: "+0.25s", title: "Advance lyrics by 0.25s" },
+                                            { delta: 1000, label: "+1s", title: "Advance lyrics by 1s" },
+                                        ].map(b => (
+                                            <button
+                                                key={b.label}
+                                                onClick={() => setLocalOffsetMs(o => o + b.delta)}
+                                                title={b.title}
+                                                style={{
+                                                    background: "rgba(255,255,255,0.1)",
+                                                    border: "none",
+                                                    borderRadius: "4px",
+                                                    color: "#fff",
+                                                    fontSize: "9.5px",
+                                                    padding: "2px 4px",
+                                                    cursor: "pointer",
+                                                }}
+                                            >
+                                                {b.label}
+                                            </button>
+                                        ))}
                                         {localOffsetMs !== 0 && (
                                             <button
                                                 onClick={() => setLocalOffsetMs(0)}
@@ -1626,14 +1625,15 @@ function FloatingLyricsDock() {
                                                     cursor: "pointer",
                                                 }}
                                             >
-                                                {localOffsetMs > 0 ? `+${(localOffsetMs / 1000).toFixed(2)}s` : `${(localOffsetMs / 1000).toFixed(2)}s`}
+                                                {localOffsetMs > 0
+                                                    ? `+${(localOffsetMs / 1000).toFixed(2)}s`
+                                                    : `${(localOffsetMs / 1000).toFixed(2)}s`}
                                             </button>
                                         )}
                                     </>
                                 )}
                                 {copiedToast && <span style={{ color: palette.accent, fontWeight: 600 }}>✓ {copiedToast}</span>}
                             </div>
-
                             <span>
                                 {source && source !== "None"
                                     ? `${source}${isEstimatedSync ? " (Auto-Sync)" : ""}`
@@ -1652,37 +1652,43 @@ let root: any = null;
 
 export default definePlugin({
     name: "SpotifyLiveLyrics",
-    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into VencordSpotifyStore & Presence.",
-authors: [{ name: "Pharphy", id: 1269662489658785895n }],
-settings,
-start() {
-document.getElementById("vc-floating-lyrics-dock")?.remove();
-container = document.createElement("div");
-container.id = "vc-floating-lyrics-dock";
-const target = document.getElementById("app-mount") || document.body;
-target.appendChild(container);
-const anyCommon = WebpackCommon as any;
-const createRootFn =
-anyCommon.createRoot ||
-anyCommon.ReactDOMClient?.createRoot ||
-anyCommon.ReactDOM?.createRoot ||
-ReactDOMClientLazy?.createRoot;
-if (typeof createRootFn === "function") {
-root = createRootFn(container);
-root.render(<FloatingLyricsDock />);
-} else if (typeof anyCommon.ReactDOM?.render === "function") {
-anyCommon.ReactDOM.render(<FloatingLyricsDock />, container);
-} else {
-throw new Error("Could not locate React createRoot or render in Discord");
-}},
-stop() {
-const anyCommon = WebpackCommon as any;
-if (root) {
-root.unmount();
-root = null;
-} else if (container && typeof anyCommon.ReactDOM?.unmountComponentAtNode === "function") {
-anyCommon.ReactDOM.unmountComponentAtNode(container);
-}
-container?.remove();
-container = null;
-},});
+    description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore & Presence.",
+    authors: [{ name: "Pharphy", id: 1269662489658785895n }],
+    settings,
+
+    start() {
+        document.getElementById("vc-floating-lyrics-dock")?.remove();
+        container = document.createElement("div");
+        container.id = "vc-floating-lyrics-dock";
+        const target = document.getElementById("app-mount") || document.body;
+        target.appendChild(container);
+
+        const anyCommon = WebpackCommon as any;
+        const createRootFn =
+            anyCommon.createRoot ||
+            anyCommon.ReactDOMClient?.createRoot ||
+            anyCommon.ReactDOM?.createRoot ||
+            ReactDOMClientLazy?.createRoot;
+
+        if (typeof createRootFn === "function") {
+            root = createRootFn(container);
+            root.render(<FloatingLyricsDock />);
+        } else if (typeof anyCommon.ReactDOM?.render === "function") {
+            anyCommon.ReactDOM.render(<FloatingLyricsDock />, container);
+        } else {
+            throw new Error("Could not locate React createRoot or render in Discord");
+        }
+    },
+
+    stop() {
+        const anyCommon = WebpackCommon as any;
+        if (root) {
+            root.unmount();
+            root = null;
+        } else if (container && typeof anyCommon.ReactDOM?.unmountComponentAtNode === "function") {
+            anyCommon.ReactDOM.unmountComponentAtNode(container);
+        }
+        container?.remove();
+        container = null;
+    },
+});
