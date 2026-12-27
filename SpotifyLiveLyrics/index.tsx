@@ -1185,18 +1185,15 @@ function FloatingLyricsDock() {
                         pointerEvents: "none",
                         userSelect: "none",
                         transform: "translateX(-50%)",
-                        animation: clashInfo.isClashing
-                            ? "none"
-                            : `pmRendezvousWaltz ${WALTZ_SECONDS}s ease-in-out infinite`,
-                        animationPlayState: isPaused ? "paused" : "running",
+                        animation: `pmRendezvousWaltz ${WALTZ_SECONDS}s ease-in-out infinite`,
+                        animationPlayState: isPaused || clashInfo.isClashing ? "paused" : "running",
                     }}
                 >
                 <div
                     style={{
-                        animation: activeSpriteUrl && !clashInfo.isClashing
-                            ? `pmRendezvousFlip ${WALTZ_SECONDS}s step-end infinite`
+                        animation: activeSpriteUrl ? `pmRendezvousFlip ${WALTZ_SECONDS}s step-end infinite`
                             : "none",
-                        animationPlayState: isPaused ? "paused" : "running",
+                        animationPlayState: isPaused || clashInfo.isClashing ? "paused" : "running",
                     }}
                 >
                     {activeSpriteUrl ? (
