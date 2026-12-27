@@ -80,6 +80,8 @@ const DEFAULT_PALETTE: CoverPalette = {
     glow: "rgba(212, 56, 44, 0.85)",
 };
 
+const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
+const WALTZ_SECONDS = 8; // rest, travel, rest, travel back
 const LINGER_DURATION_MS = 3200;
 const MAX_LINGERING_LINES = 4;
 const NOTE_GLYPHS = ["♪", "♫", "♬", "♩"];
@@ -932,25 +934,26 @@ function FloatingLyricsDock() {
     const progressPct = track ? Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100)) : 0;
     const currentLine = activeIndex >= 0 && syncedLines[activeIndex] ? syncedLines[activeIndex] : null;
 
-    // Clash at the end of every 2nd vocal lyric line during "Rendezvous"
+    // Clash at the end of every 2nd vocal lyric line during "Rendezvous".
+    // It can carry over into the next line so it lasts the full duration.
     const clashInfo = useMemo(() => {
-        if (!showRendezvousStage || !currentLine || currentLine.isInstrumental || activeIndex < 0) {
-            return { isClashing: false, burstKey: 0 };
-        }
+        const result = { isClashing: false, burstKey: 0 };
+        if (!showRendezvousStage || activeIndex < 0) return result;
+
         let vocalCount = 0;
         for (let i = 0; i <= activeIndex; i++) {
-            if (!syncedLines[i]?.isInstrumental) vocalCount++;
-        }
-        if (vocalCount > 0 && vocalCount % 2 === 0) {
-            const sungEnd = getLineSungEndMs(currentLine);
-            const clashStart = Math.max(currentLine.time, sungEnd - 220);
-            const clashEnd = Math.min(currentLine.endTime + 450, clashStart + 950);
-            if (elapsedMs >= clashStart && elapsedMs <= clashEnd) {
+            const line = syncedLines[i];
+            if (!line || line.isInstrumental) continue;
+            vocalCount++;
+            if (vocalCount % 2 !== 0) continue;
+
+            const clashStart = Math.max(line.time, getLineSungEndMs(line) - 220);
+            if (elapsedMs >= clashStart && elapsedMs <= clashStart + CLASH_DURATION_MS) {
                 return { isClashing: true, burstKey: vocalCount };
             }
         }
-        return { isClashing: false, burstKey: 0 };
-    }, [showRendezvousStage, currentLine, activeIndex, syncedLines, elapsedMs]);
+        return result;
+    }, [showRendezvousStage, activeIndex, syncedLines, elapsedMs]);
 
     const scatterLayout = useMemo(() => {
         if (!currentLine) return null;
@@ -1130,48 +1133,19 @@ function FloatingLyricsDock() {
                     }
                 }
                 @keyframes pmRendezvousWaltz {
-                    0% {
-                        transform: translate(-50%, 0px) translateX(-70px) translateY(0px) rotate(-3deg);
-                    }
-                    25% {
-                        transform: translate(-50%, 0px) translateX(0px) translateY(-16px) rotate(1.5deg);
-                    }
-                    50% {
-                        transform: translate(-50%, 0px) translateX(70px) translateY(0px) rotate(3deg);
-                    }
-                    75% {
-                        transform: translate(-50%, 0px) translateX(0px) translateY(12px) rotate(-1.5deg);
-                    }
-                    100% {
-                        transform: translate(-50%, 0px) translateX(-70px) translateY(0px) rotate(-3deg);
-                    }
+                    0%, 35%, 100% { transform: translate(calc(-50% - 70px), 0px); }
+                    50%, 85% { transform: translate(calc(-50% + 70px), 0px); }
                 }
-                @keyframes pmRendezvousClash {
-                    0% {
-                        transform: translate(-50%, 0px) scale(0.88);
-                        filter: brightness(1.8) drop-shadow(0 0 26px rgba(255, 195, 75, 0.95));
-                    }
-                    18% {
-                        transform: translate(-50%, -10px) scale(1.18) rotate(-2deg);
-                        filter: brightness(1.5) drop-shadow(0 0 32px rgba(220, 45, 45, 0.95));
-                    }
-                    38% {
-                        transform: translate(-50%, 2px) scale(1.04) rotate(1.5deg);
-                    }
-                    100% {
-                        transform: translate(-50%, 0px) scale(1.0) rotate(0deg);
-                        filter: brightness(1) drop-shadow(0 6px 18px rgba(0, 0, 0, 0.85));
-                    }
-                }
-                @keyframes pmClashShockwave {
-                    0% {
-                        opacity: 0.95;
-                        transform: translate(-50%, -50%) scale(0.2);
-                    }
-                    100% {
-                        opacity: 0;
-                        transform: translate(-50%, -50%) scale(2.4);
-                    }
+                @keyframes pmRendezvousFlip {
+                    0% { transform: scaleX(1); }
+                    35% { transform: scaleX(-1); }
+                    38.75% { transform: scaleX(1); }
+                    42.5% { transform: scaleX(-1); }
+                    46.25% { transform: scaleX(1); }
+                    85% { transform: scaleX(-1); }
+                    88.75% { transform: scaleX(1); }
+                    92.5% { transform: scaleX(-1); }
+                    96.25%, 100% { transform: scaleX(1); }
                 }
             `}</style>
 
@@ -1214,30 +1188,21 @@ function FloatingLyricsDock() {
                         zIndex: 999991,
                         pointerEvents: "none",
                         userSelect: "none",
-                        animation: isPaused
+                        transform: "translateX(-50%)",
+                        animation: clashInfo.isClashing
                             ? "none"
-                            : clashInfo.isClashing
-                              ? "pmRendezvousClash 0.75s cubic-bezier(0.22, 1, 0.36, 1) forwards"
-                              : "pmRendezvousWaltz 5.4s ease-in-out infinite",
+                            : `pmRendezvousWaltz ${WALTZ_SECONDS}s linear infinite`,
+                        animationPlayState: isPaused ? "paused" : "running",
                     }}
                 >
-                    {clashInfo.isClashing && (
-                        <div
-                            key={`burst-${clashInfo.burstKey}`}
-                            style={{
-                                position: "absolute",
-                                left: "50%",
-                                top: "50%",
-                                width: `${Math.round(130 * spriteScaleFactor)}px`,
-                                height: `${Math.round(130 * spriteScaleFactor)}px`,
-                                borderRadius: "50%",
-                                border: "3px solid #f7d488",
-                                boxShadow: "0 0 28px rgba(220, 48, 48, 0.95), inset 0 0 20px rgba(247, 212, 136, 0.8)",
-                                animation: "pmClashShockwave 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards",
-                            }}
-                        />
-                    )}
-
+                <div
+                    style={{
+                        animation: activeSpriteUrl && !clashInfo.isClashing
+                            ? `pmRendezvousFlip ${WALTZ_SECONDS}s step-end infinite`
+                            : "none",
+                        animationPlayState: isPaused ? "paused" : "running",
+                    }}
+                >
                     {activeSpriteUrl ? (
                         <img
                             src={activeSpriteUrl}
@@ -1246,7 +1211,6 @@ function FloatingLyricsDock() {
                                 height: `${Math.round(180 * spriteScaleFactor)}px`,
                                 width: "auto",
                                 objectFit: "contain",
-                                filter: "drop-shadow(0 8px 20px rgba(0, 0, 0, 0.85))",
                                 display: "block",
                             }}
                         />
@@ -1271,6 +1235,7 @@ function FloatingLyricsDock() {
                             {clashInfo.isClashing ? "⚔ CLASH ⚔" : "♪ Waltz & Clash — Set Sprite URLs in Settings ♪"}
                         </div>
                     )}
+                </div>
                 </div>
             )}
 
