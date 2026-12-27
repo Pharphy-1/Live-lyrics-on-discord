@@ -136,6 +136,11 @@ const settings = definePluginSettings({
         description: "Exclusive to Mili - Rendezvous: Image/GIF URL for the Meursault & Jeanne clash sprite",
         default: "",
     },
+    rendezvousClashVfxUrl: {
+        type: OptionType.STRING,
+        description: "Optional: your own image/GIF link for the clash effect (blank = simple sparks)",
+        default: "",
+    },
     rendezvousSpriteScale: {
         type: OptionType.SLIDER,
         description: "Size scale for the Rendezvous waltz & clash sprites",
@@ -719,6 +724,7 @@ function FloatingLyricsDock() {
         minimizedOverlayScale,
         rendezvousWaltzSpriteUrl,
         rendezvousClashSpriteUrl,
+        rendezvousClashVfxUrl,
         rendezvousSpriteScale,
         autoEstimatePlainSync,
         spotifySpDcCookie,
@@ -729,6 +735,7 @@ function FloatingLyricsDock() {
         "minimizedOverlayScale",
         "rendezvousWaltzSpriteUrl",
         "rendezvousClashSpriteUrl",
+        "rendezvousClashVfxUrl",
         "rendezvousSpriteScale",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
@@ -1138,6 +1145,10 @@ function FloatingLyricsDock() {
                     50% { transform: translate(-50%, 0px) translateX(70px) translateY(0px) rotate(3deg); }
                     75% { transform: translate(-50%, 0px) translateX(0px) translateY(12px) rotate(-1.5deg); }
                 }
+                @keyframes pmSpark {
+                    0% { opacity: 1; transform: rotate(var(--a)) translateX(8px); }
+                    100% { opacity: 0; transform: rotate(var(--a)) translateX(70px); }
+                }
                 @keyframes pmRendezvousFlip {
                     0% { transform: scaleX(1); }
                     50% { transform: scaleX(-1); }
@@ -1189,6 +1200,60 @@ function FloatingLyricsDock() {
                         animationPlayState: isPaused || clashInfo.isClashing ? "paused" : "running",
                     }}
                 >
+                {/* faint spotlight from above; raise opacity to make it stronger */}
+                <div
+                    style={{
+                        position: "absolute",
+                        left: "50%",
+                        bottom: "-6px",
+                        width: `${Math.round(190 * spriteScaleFactor)}px`,
+                        height: `${Math.round(260 * spriteScaleFactor)}px`,
+                        transform: "translateX(-50%)",
+                        clipPath: "polygon(40% 0%, 60% 0%, 100% 100%, 0% 100%)",
+                        background: "linear-gradient(180deg, #b87683 0%, #961832 45%, rgba(114, 9, 22, 0) 100%)",
+                        filter: "blur(6px)",
+                        mixBlendMode: "screen",
+                        opacity: 0.2,
+                        zIndex: 2,
+                    }}
+                />
+
+                {clashInfo.isClashing && (
+                    <div
+                        key={`vfx-${clashInfo.burstKey}`}
+                        style={{ position: "absolute", left: "50%", top: "50%", zIndex: 1 }}
+                    >
+                        {rendezvousClashVfxUrl.trim() ? (
+                            <img
+                                src={rendezvousClashVfxUrl.trim()}
+                                alt=""
+                                style={{
+                                    position: "absolute",
+                                    height: `${Math.round(220 * spriteScaleFactor)}px`,
+                                    maxWidth: "none",
+                                    transform: "translate(-50%, -50%)",
+                                }}
+                            />
+                        ) : (
+                            [0, 40, 85, 140, 190, 235, 290, 325].map((angle, i) => (
+                                <span
+                                    key={angle}
+                                    style={{
+                                        position: "absolute",
+                                        width: `${Math.round((i % 2 ? 26 : 44) * spriteScaleFactor)}px`,
+                                        height: "3px",
+                                        background: "linear-gradient(90deg, transparent, #ffd36b, #ffffff)",
+                                        transformOrigin: "left center",
+                                        opacity: 0,
+                                        "--a": `${angle}deg`,
+                                        animation: `pmSpark 0.45s ease-out ${(i % 3) * 0.08}s 5`,
+                                        animationPlayState: isPaused ? "paused" : "running",
+                                    } as React.CSSProperties}
+                                />
+                            ))
+                        )}
+                    </div>
+                )}
                 <div
                     style={{
                         animation: activeSpriteUrl ? `pmRendezvousFlip ${WALTZ_SECONDS}s step-end infinite`
