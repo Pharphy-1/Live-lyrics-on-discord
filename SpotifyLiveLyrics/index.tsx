@@ -1200,23 +1200,48 @@ function FloatingLyricsDock() {
                         animationPlayState: isPaused || clashInfo.isClashing ? "paused" : "running",
                     }}
                 >
-                {/* faint spotlight from above; raise opacity to make it stronger */}
+                {/* faint spotlight from above; raise the opacity on this wrapper to make it stronger */}
                 <div
                     style={{
                         position: "absolute",
                         left: "50%",
-                        bottom: "-6px",
-                        width: `${Math.round(190 * spriteScaleFactor)}px`,
-                        height: `${Math.round(260 * spriteScaleFactor)}px`,
+                        bottom: "-18px",
+                        width: `${Math.round(220 * spriteScaleFactor)}px`,
+                        height: `${Math.round(300 * spriteScaleFactor)}px`,
                         transform: "translateX(-50%)",
-                        clipPath: "polygon(40% 0%, 60% 0%, 100% 100%, 0% 100%)",
-                        background: "linear-gradient(180deg, #b87683 0%, #961832 45%, rgba(114, 9, 22, 0) 100%)",
-                        filter: "blur(6px)",
                         mixBlendMode: "screen",
-                        opacity: 0.2,
+                        opacity: 0.32,
                         zIndex: 2,
                     }}
-                />
+                >
+                    {/* wide soft beam, then a narrow brighter core */}
+                    {[
+                        { clip: "polygon(42% 0%, 58% 0%, 100% 92%, 0% 92%)", blur: 14, color: "#961832" },
+                        { clip: "polygon(46% 0%, 54% 0%, 74% 92%, 26% 92%)", blur: 9, color: "#b87683" },
+                    ].map(beam => (
+                        <div key={beam.color} style={{ position: "absolute", inset: 0, filter: `blur(${beam.blur}px)` }}>
+                            <div
+                                style={{
+                                    width: "100%",
+                                    height: "100%",
+                                    clipPath: beam.clip,
+                                    background: `linear-gradient(180deg, ${beam.color} 0%, ${beam.color}aa 45%, transparent 92%)`,
+                                }}
+                            />
+                        </div>
+                    ))}
+                    {/* pool of light on the floor */}
+                    <div
+                        style={{
+                            position: "absolute",
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            height: "16%",
+                            background: "radial-gradient(ellipse closest-side, #b87683, #961832 55%, transparent 100%)",
+                        }}
+                    />
+                </div>
 
                 {clashInfo.isClashing && (
                     <div
