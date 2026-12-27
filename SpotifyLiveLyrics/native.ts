@@ -1,4 +1,7 @@
 import { IpcMainInvokeEvent } from "electron";
+import { CspPolicies, ImageSrc } from "@main/csp";
+
+CspPolicies["limbuscompany.wiki.gg"] = ImageSrc;
 
 interface NativeLyricsResponse {
     syncedLrc: string | null;
