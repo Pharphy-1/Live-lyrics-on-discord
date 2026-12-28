@@ -2050,7 +2050,7 @@ let container: HTMLDivElement | null = null;
 let root: any = null;
 
 export default definePlugin({
-    name: "SpotifyLiveLyrics",
+    name: "Experiment",
     description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore & Presence.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
