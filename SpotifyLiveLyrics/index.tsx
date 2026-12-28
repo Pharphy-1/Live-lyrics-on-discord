@@ -157,7 +157,7 @@ const settings = definePluginSettings({
     },
     heroVideoUrl: {
         type: OptionType.STRING,
-        description: "Mili - Hero: direct video link (.mp4 or .webm) to play full screen at 2:25",
+        description: "Mili - Hero: YouTube or direct .mp4/.webm link to play full screen at 2:25",
         default: "",
     },
     rendezvousSpriteScale: {
@@ -733,6 +733,53 @@ function getLiveSpotifyPlayback(): { track: TrackInfo; positionMs: number; isPla
     } catch {
         return null;
     }
+}
+
+function getYouTubeId(url: string): string | null {
+    return url.match(/(?:youtu\.be\/|[?&]v=|\/embed\/|\/shorts\/)([\w-]{11})/)?.[1] ?? null;
+}
+
+function HeroYouTube({ id, time, paused }: { id: string; time: number; paused: boolean }) {
+    const frame = useRef<HTMLIFrameElement | null>(null);
+    const startAt = useRef(Math.floor(time));
+    const lastTime = useRef(time);
+    const send = (func: string, args: unknown[] = []) =>
+        frame.current?.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args }), "https://www.youtube.com");
+
+    useEffect(() => {
+        // a jump means the song was seeked
+        if (Math.abs(time - lastTime.current) > 1.5) send("seekTo", [time, true]);
+        lastTime.current = time;
+    }, [time]);
+
+    useEffect(() => {
+        send(paused ? "pauseVideo" : "playVideo");
+    }, [paused, Math.floor(time)]);
+
+    return (
+        <iframe
+            ref={frame}
+            src={`https://www.youtube.com/embed/${id}?autoplay=1&mute=1&controls=0&enablejsapi=1&playsinline=1&rel=0&start=${startAt.current}`}
+            allow="autoplay; encrypted-media"
+            referrerPolicy="strict-origin-when-cross-origin"
+            onLoad={() => {
+                send("seekTo", [time, true]);
+                send(paused ? "pauseVideo" : "playVideo");
+            }}
+            style={{
+                position: "fixed",
+                left: "50%",
+                top: "50%",
+                transform: "translate(-50%, -50%)",
+                // covers any window shape by cropping the overflow
+                width: "max(100vw, 177.78vh)",
+                height: "max(56.25vw, 100vh)",
+                border: "none",
+                zIndex: 999991,
+                pointerEvents: "none",
+            }}
+        />
+    );
 }
 
 function FloatingLyricsDock() {
@@ -1442,7 +1489,10 @@ function FloatingLyricsDock() {
             )}
 
             {/* 2:25: full-screen video, kept in step with the song */}
-            {showHeroStage && elapsedMs >= HERO_RISE_MS && heroVideoUrl.trim() && (
+            {showHeroStage && elapsedMs >= HERO_RISE_MS && getYouTubeId(heroVideoUrl) && (
+                <HeroYouTube id={getYouTubeId(heroVideoUrl)!} time={(elapsedMs - HERO_RISE_MS) / 1000} paused={isPaused} />
+            )}
+            {showHeroStage && elapsedMs >= HERO_RISE_MS && heroVideoUrl.trim() && !getYouTubeId(heroVideoUrl) && (
                 <video
                     src={heroVideoUrl.trim()}
                     muted
