@@ -82,7 +82,8 @@ const DEFAULT_PALETTE: CoverPalette = {
 
 const HERO_SWITCH_MS = 60000; // 1:00, when she stops riding and starts walking
 const HERO_WALK_END_MS = 107000; // 1:47, when the walking stops
-const HERO_RISE_MS = 142000; // 2:22, she gets up and her lance forms
+const HERO_RISE_MS = 142000; // 2:22, she gets up and charges
+const HERO_FALL_MS = 128000; // 2:08, defeated again until she rises
 const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
 const WALTZ_SECONDS = 5.4; // one trip across and back
 const LINGER_DURATION_MS = 3200;
@@ -1204,17 +1205,6 @@ function FloatingLyricsDock() {
                     0%, 56% { transform: translateX(0); }
                     70%, 100% { transform: translateX(40vw); }
                 }
-                @keyframes pmLanceStrike {
-                    0%, 46% { transform: translate(0, 0) rotate(0deg); }
-                    56%, 82% { transform: translate(0, 0) rotate(90deg); }
-                    90% { transform: translate(0, 80px) rotate(90deg); }
-                    93% { transform: translate(0, 68px) rotate(95deg); }
-                    97%, 100% { transform: translate(0, 80px) rotate(90deg); }
-                }
-                @keyframes pmLanceForm {
-                    0% { clip-path: inset(100% -20px -20px -20px); opacity: 0.3; }
-                    100% { clip-path: inset(-20px -20px -20px -20px); opacity: 1; }
-                }
                 @keyframes pmSpark {
                     0% { opacity: 1; transform: rotate(var(--a)) translateX(8px); }
                     100% { opacity: 0; transform: rotate(var(--a)) translateX(70px); }
@@ -1393,7 +1383,7 @@ function FloatingLyricsDock() {
             )}
 
             {/* Mili - "Hero": galloping around the screen on a cardboard horse */}
-            {showHeroStage && (elapsedMs < HERO_SWITCH_MS || (elapsedMs >= HERO_WALK_END_MS && elapsedMs < HERO_RISE_MS)) && (
+            {showHeroStage && (elapsedMs < HERO_SWITCH_MS || (elapsedMs >= HERO_WALK_END_MS && elapsedMs < HERO_FALL_MS)) && (
                 <div
                     style={{
                         position: "fixed",
@@ -1431,7 +1421,7 @@ function FloatingLyricsDock() {
             )}
 
             {/* after 1:00: she trudges slowly along the bottom */}
-            {showHeroStage && elapsedMs >= HERO_SWITCH_MS && elapsedMs < HERO_WALK_END_MS && heroDefeatedSpriteUrl.trim() && (
+            {showHeroStage && ((elapsedMs >= HERO_SWITCH_MS && elapsedMs < HERO_WALK_END_MS) || (elapsedMs >= HERO_FALL_MS && elapsedMs < HERO_RISE_MS)) && heroDefeatedSpriteUrl.trim() && (
                 <div
                     style={{
                         position: "fixed",
@@ -1460,7 +1450,7 @@ function FloatingLyricsDock() {
                 </div>
             )}
 
-            {/* 2:22: she gets up and her lance forms */}
+            {/* 2:22: she gets up and charges */}
             {showHeroStage && elapsedMs >= HERO_RISE_MS && (
                 <div
                     style={{
@@ -1490,34 +1480,6 @@ function FloatingLyricsDock() {
                             }}
                         />
                     )}
-                    <div
-                        style={{
-                            position: "absolute",
-                            right: "20px",
-                            bottom: 0,
-                            transformOrigin: "50% 72%",
-                            animation: "pmLanceStrike 9s ease-in both",
-                            animationPlayState: isPaused ? "paused" : "running",
-                        }}
-                    >
-                    <svg
-                        viewBox="0 0 60 320"
-                        width="60"
-                        height="320"
-                        style={{
-                            display: "block",
-                            filter: "drop-shadow(0 0 7px #961832)",
-                            animation: "pmLanceForm 1.8s ease-in-out 1.6s both",
-                            animationPlayState: isPaused ? "paused" : "running",
-                        }}
-                    >
-                        <path d="M30 0 L46 205 L14 205 Z" fill="#961832" />
-                        <path d="M30 0 L34 205 L26 205 Z" fill="#b87683" />
-                        <path d="M2 224 Q30 190 58 224 L36 220 L36 232 L24 232 L24 220 Z" fill="#720916" />
-                        <rect x="26" y="230" width="8" height="70" fill="#45171e" />
-                        <circle cx="30" cy="308" r="9" fill="#720916" />
-                    </svg>
-                    </div>
                 </div>
             )}
 
