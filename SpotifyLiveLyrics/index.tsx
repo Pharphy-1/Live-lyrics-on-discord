@@ -82,7 +82,7 @@ const DEFAULT_PALETTE: CoverPalette = {
 
 const HERO_SWITCH_MS = 60000; // 1:00, when she stops riding and starts walking
 const HERO_WALK_END_MS = 107000; // 1:47, when the walking stops
-const HERO_RISE_MS = 142000; // 2:22, she gets up and charges
+const HERO_RISE_MS = 145000; // 2:25, the video starts
 const HERO_FALL_MS = 128000; // 2:08, defeated again until she rises
 const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
 const WALTZ_SECONDS = 5.4; // one trip across and back
@@ -155,9 +155,9 @@ const settings = definePluginSettings({
         description: "Mili - Hero: image/GIF link for defeated Sancho after 1:00 (facing right)",
         default: "",
     },
-    heroRiseSpriteUrl: {
+    heroVideoUrl: {
         type: OptionType.STRING,
-        description: "Mili - Hero: image/GIF link for her standing up at 2:22",
+        description: "Mili - Hero: direct video link (.mp4 or .webm) to play full screen at 2:25",
         default: "",
     },
     rendezvousSpriteScale: {
@@ -746,7 +746,7 @@ function FloatingLyricsDock() {
         rendezvousClashVfxUrl,
         heroSpriteUrl,
         heroDefeatedSpriteUrl,
-        heroRiseSpriteUrl,
+        heroVideoUrl,
         rendezvousSpriteScale,
         autoEstimatePlainSync,
         spotifySpDcCookie,
@@ -760,7 +760,7 @@ function FloatingLyricsDock() {
         "rendezvousClashVfxUrl",
         "heroSpriteUrl",
         "heroDefeatedSpriteUrl",
-        "heroRiseSpriteUrl",
+        "heroVideoUrl",
         "rendezvousSpriteScale",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
@@ -1196,15 +1196,6 @@ function FloatingLyricsDock() {
                     0%, 100% { transform: rotate(-1.5deg); }
                     50% { transform: rotate(2deg); }
                 }
-                @keyframes pmHeroRise {
-                    0% { opacity: 0.5; transform: translateY(45px) rotate(-70deg); }
-                    60% { opacity: 1; transform: translateY(14px) rotate(-18deg); }
-                    100% { opacity: 1; transform: translateY(0px) rotate(0deg); }
-                }
-                @keyframes pmHeroCharge {
-                    0%, 56% { transform: translateX(0); }
-                    70%, 100% { transform: translateX(40vw); }
-                }
                 @keyframes pmSpark {
                     0% { opacity: 1; transform: rotate(var(--a)) translateX(8px); }
                     100% { opacity: 0; transform: rotate(var(--a)) translateX(70px); }
@@ -1450,37 +1441,31 @@ function FloatingLyricsDock() {
                 </div>
             )}
 
-            {/* 2:22: she gets up and charges */}
-            {showHeroStage && elapsedMs >= HERO_RISE_MS && (
-                <div
+            {/* 2:25: full-screen video, kept in step with the song */}
+            {showHeroStage && elapsedMs >= HERO_RISE_MS && heroVideoUrl.trim() && (
+                <video
+                    src={heroVideoUrl.trim()}
+                    muted
+                    playsInline
+                    preload="auto"
+                    ref={video => {
+                        if (!video) return;
+                        const target = (elapsedMs - HERO_RISE_MS) / 1000;
+                        const ended = target >= video.duration;
+                        if (!ended && Math.abs(video.currentTime - target) > 0.4) video.currentTime = target;
+                        if (isPaused || ended) video.pause();
+                        else if (video.paused) video.play().catch(() => {});
+                    }}
                     style={{
                         position: "fixed",
-                        left: "calc(30% - 130px)",
-                        bottom: "20px",
-                        width: "260px",
-                        height: "320px",
+                        inset: 0,
+                        width: "100vw",
+                        height: "100vh",
+                        objectFit: "cover", // "contain" shows the whole frame with empty borders
                         zIndex: 999991,
                         pointerEvents: "none",
-                        animation: "pmHeroCharge 9s ease-in both",
-                        animationPlayState: isPaused ? "paused" : "running",
                     }}
-                >
-                    {heroRiseSpriteUrl.trim() && (
-                        <img
-                            src={heroRiseSpriteUrl.trim()}
-                            alt=""
-                            style={{
-                                position: "absolute",
-                                left: "30px",
-                                bottom: 0,
-                                height: "200px",
-                                transformOrigin: "bottom center",
-                                animation: "pmHeroRise 2s ease-out both",
-                                animationPlayState: isPaused ? "paused" : "running",
-                            }}
-                        />
-                    )}
-                </div>
+                />
             )}
 
             <button
