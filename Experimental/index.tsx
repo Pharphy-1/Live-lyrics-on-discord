@@ -1443,6 +1443,7 @@ function FloatingLyricsDock() {
                     }}
                 >
                     <div style={{ animation: "pmHeroFace 36s step-end infinite", animationPlayState: isPaused ? "paused" : "running" }}>
+                        <div style={{ transform: "scaleX(-1)" }}>
                         <img
                             src={heroDefeatedSpriteUrl.trim()}
                             alt=""
@@ -1454,6 +1455,7 @@ function FloatingLyricsDock() {
                                 animationPlayState: isPaused ? "paused" : "running",
                             }}
                         />
+                        </div>
                     </div>
                 </div>
             )}
