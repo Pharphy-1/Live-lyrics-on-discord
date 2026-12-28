@@ -80,8 +80,8 @@ const DEFAULT_PALETTE: CoverPalette = {
     glow: "rgba(212, 56, 44, 0.85)",
 };
 
-const HERO_SWITCH_MS = 50000; // 0:50, when she stops riding and starts walking
-const HERO_WALK_END_MS = 103000; // 1:43, when the walking stops
+const HERO_SWITCH_MS = 60000; // 1:00, when she stops riding and starts walking
+const HERO_WALK_END_MS = 107000; // 1:47, when the walking stops
 const HERO_RISE_MS = 142000; // 2:22, she gets up and her lance forms
 const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
 const WALTZ_SECONDS = 5.4; // one trip across and back
@@ -151,7 +151,7 @@ const settings = definePluginSettings({
     },
     heroDefeatedSpriteUrl: {
         type: OptionType.STRING,
-        description: "Mili - Hero: image/GIF link for defeated Sancho after 0:50 (facing right)",
+        description: "Mili - Hero: image/GIF link for defeated Sancho after 1:00 (facing right)",
         default: "",
     },
     heroRiseSpriteUrl: {
@@ -1430,7 +1430,7 @@ function FloatingLyricsDock() {
                 </div>
             )}
 
-            {/* after 0:50: she trudges slowly along the bottom */}
+            {/* after 1:00: she trudges slowly along the bottom */}
             {showHeroStage && elapsedMs >= HERO_SWITCH_MS && elapsedMs < HERO_WALK_END_MS && heroDefeatedSpriteUrl.trim() && (
                 <div
                     style={{
@@ -2048,7 +2048,7 @@ let container: HTMLDivElement | null = null;
 let root: any = null;
 
 export default definePlugin({
-    name: "ExperimentalSpotifyLyrics",
+    name: "SpotifyLiveLyrics",
     description: "Millisecond-accurate SpotifyLiveLyrics hooked directly into Vencord SpotifyStore & Presence.",
     authors: [{ name: "Pharphy", id: 1269662489658785895n }],
     settings,
