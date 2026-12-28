@@ -80,6 +80,9 @@ const DEFAULT_PALETTE: CoverPalette = {
     glow: "rgba(212, 56, 44, 0.85)",
 };
 
+const HERO_SWITCH_MS = 60000; // 1:00, when she stops riding and starts walking
+const HERO_WALK_END_MS = 107000; // 1:47, when the walking stops
+const HERO_RISE_MS = 142000; // 2:22, she gets up and her lance forms
 const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
 const WALTZ_SECONDS = 5.4; // one trip across and back
 const LINGER_DURATION_MS = 3200;
@@ -139,6 +142,21 @@ const settings = definePluginSettings({
     rendezvousClashVfxUrl: {
         type: OptionType.STRING,
         description: "Optional: your own image/GIF link for the clash effect (blank = simple sparks)",
+        default: "",
+    },
+    heroSpriteUrl: {
+        type: OptionType.STRING,
+        description: "Mili - Hero: image/GIF link for the rider (she should face right)",
+        default: "",
+    },
+    heroDefeatedSpriteUrl: {
+        type: OptionType.STRING,
+        description: "Mili - Hero: image/GIF link for defeated Sancho after 1:00 (facing right)",
+        default: "",
+    },
+    heroRiseSpriteUrl: {
+        type: OptionType.STRING,
+        description: "Mili - Hero: image/GIF link for her standing up at 2:22",
         default: "",
     },
     rendezvousSpriteScale: {
@@ -725,6 +743,9 @@ function FloatingLyricsDock() {
         rendezvousWaltzSpriteUrl,
         rendezvousClashSpriteUrl,
         rendezvousClashVfxUrl,
+        heroSpriteUrl,
+        heroDefeatedSpriteUrl,
+        heroRiseSpriteUrl,
         rendezvousSpriteScale,
         autoEstimatePlainSync,
         spotifySpDcCookie,
@@ -736,6 +757,9 @@ function FloatingLyricsDock() {
         "rendezvousWaltzSpriteUrl",
         "rendezvousClashSpriteUrl",
         "rendezvousClashVfxUrl",
+        "heroSpriteUrl",
+        "heroDefeatedSpriteUrl",
+        "heroRiseSpriteUrl",
         "rendezvousSpriteScale",
         "autoEstimatePlainSync",
         "spotifySpDcCookie",
@@ -774,6 +798,9 @@ function FloatingLyricsDock() {
     const scaleFactor = Math.max(0.4, minimizedOverlayScale || 1);
     const spriteScaleFactor = Math.max(0.4, rendezvousSpriteScale || 1);
     const showRendezvousStage = !isOpen && isRendezvousTrack(track);
+
+    const showHeroStage =
+        !isOpen && !!track && cleanTrackTitle(track.title).toLowerCase() === "hero" && track.artist.toLowerCase().includes("mili");
 
     useEffect(() => {
         return () => {
@@ -1145,6 +1172,49 @@ function FloatingLyricsDock() {
                     50% { transform: translate(-50%, 0px) translateX(70px) translateY(0px) rotate(3deg); }
                     75% { transform: translate(-50%, 0px) translateX(0px) translateY(12px) rotate(-1.5deg); }
                 }
+                @keyframes pmHeroLap {
+                    0%, 100% { left: 8px; top: calc(100vh - 220px); }
+                    35% { left: calc(100vw - 190px); top: calc(100vh - 220px); }
+                    50% { left: calc(100vw - 190px); top: 40px; }
+                    85% { left: 8px; top: 40px; }
+                }
+                @keyframes pmHeroFace {
+                    0% { transform: scaleX(1); }
+                    50% { transform: scaleX(-1); }
+                    100% { transform: scaleX(1); }
+                }
+                @keyframes pmHeroGallop {
+                    0%, 100% { transform: translateY(0px) rotate(-5deg); }
+                    50% { transform: translateY(-16px) rotate(6deg); }
+                }
+                @keyframes pmHeroTrudge {
+                    0%, 100% { left: 8px; }
+                    50% { left: calc(100vw - 180px); }
+                }
+                @keyframes pmHeroPlod {
+                    0%, 100% { transform: rotate(-1.5deg); }
+                    50% { transform: rotate(2deg); }
+                }
+                @keyframes pmHeroRise {
+                    0% { opacity: 0.5; transform: translateY(45px) rotate(-70deg); }
+                    60% { opacity: 1; transform: translateY(14px) rotate(-18deg); }
+                    100% { opacity: 1; transform: translateY(0px) rotate(0deg); }
+                }
+                @keyframes pmHeroCharge {
+                    0%, 56% { transform: translateX(0); }
+                    70%, 100% { transform: translateX(40vw); }
+                }
+                @keyframes pmLanceStrike {
+                    0%, 46% { transform: translate(0, 0) rotate(0deg); }
+                    56%, 82% { transform: translate(0, 0) rotate(90deg); }
+                    90% { transform: translate(0, 80px) rotate(90deg); }
+                    93% { transform: translate(0, 68px) rotate(95deg); }
+                    97%, 100% { transform: translate(0, 80px) rotate(90deg); }
+                }
+                @keyframes pmLanceForm {
+                    0% { clip-path: inset(100% -20px -20px -20px); opacity: 0.3; }
+                    100% { clip-path: inset(-20px -20px -20px -20px); opacity: 1; }
+                }
                 @keyframes pmSpark {
                     0% { opacity: 1; transform: rotate(var(--a)) translateX(8px); }
                     100% { opacity: 0; transform: rotate(var(--a)) translateX(70px); }
@@ -1319,6 +1389,135 @@ function FloatingLyricsDock() {
                         </div>
                     )}
                 </div>
+                </div>
+            )}
+
+            {/* Mili - "Hero": galloping around the screen on a cardboard horse */}
+            {showHeroStage && (elapsedMs < HERO_SWITCH_MS || (elapsedMs >= HERO_WALK_END_MS && elapsedMs < HERO_RISE_MS)) && (
+                <div
+                    style={{
+                        position: "fixed",
+                        width: "180px",
+                        height: "210px",
+                        zIndex: 999991,
+                        pointerEvents: "none",
+                        animation: "pmHeroLap 14s linear infinite",
+                        animationPlayState: isPaused ? "paused" : "running",
+                    }}
+                >
+                    <div style={{ width: "100%", height: "100%", animation: "pmHeroFace 14s step-end infinite", animationPlayState: isPaused ? "paused" : "running" }}>
+                        <div style={{ position: "relative", width: "100%", height: "100%", animation: "pmHeroGallop 0.5s ease-in-out infinite", animationPlayState: isPaused ? "paused" : "running" }}>
+                            {heroSpriteUrl.trim() && (
+                                <img
+                                    src={heroSpriteUrl.trim()}
+                                    alt=""
+                                    style={{ position: "absolute", left: "50%", bottom: "60px", height: "140px", transform: "translateX(-60%)" }}
+                                />
+                            )}
+                            <svg viewBox="0 0 180 120" width="180" height="120" style={{ position: "absolute", left: 0, bottom: 0 }}>
+                                <g fill="#b98a52" stroke="#5e4023" strokeWidth="3" strokeLinejoin="round">
+                                    <path d="M48 84 L38 116 L52 116 L62 86 Z M112 86 L124 116 L138 116 L126 84 Z" />
+                                    <path d="M32 48 L12 72 L24 82 L42 62 Z" />
+                                    <path d="M34 46 L122 46 L134 14 L146 4 L150 16 L174 36 L166 50 L144 42 L136 88 L40 90 Z" />
+                                </g>
+                                <path d="M122 46 L134 14 L124 20 L110 46 Z" fill="#7a5530" />
+                                <circle cx="148" cy="26" r="4" fill="#2b1c0e" />
+                                <path d="M62 52 L86 48 L88 60 L64 64 Z" fill="#e6d3a3" opacity="0.85" />
+                                <path d="M46 76 H130" stroke="#8a6438" strokeWidth="2" strokeDasharray="6 5" />
+                            </svg>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* after 1:00: she trudges slowly along the bottom */}
+            {showHeroStage && elapsedMs >= HERO_SWITCH_MS && elapsedMs < HERO_WALK_END_MS && heroDefeatedSpriteUrl.trim() && (
+                <div
+                    style={{
+                        position: "fixed",
+                        bottom: "12px",
+                        zIndex: 999991,
+                        pointerEvents: "none",
+                        animation: "pmHeroTrudge 36s linear infinite",
+                        animationPlayState: isPaused ? "paused" : "running",
+                    }}
+                >
+                    <div style={{ animation: "pmHeroFace 36s step-end infinite", animationPlayState: isPaused ? "paused" : "running" }}>
+                        <div style={{ transform: "scaleX(-1)" }}>
+                        <img
+                            src={heroDefeatedSpriteUrl.trim()}
+                            alt=""
+                            style={{
+                                display: "block",
+                                height: "150px",
+                                transformOrigin: "bottom center",
+                                animation: "pmHeroPlod 1.8s ease-in-out infinite",
+                                animationPlayState: isPaused ? "paused" : "running",
+                            }}
+                        />
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* 2:22: she gets up and her lance forms */}
+            {showHeroStage && elapsedMs >= HERO_RISE_MS && (
+                <div
+                    style={{
+                        position: "fixed",
+                        left: "calc(30% - 130px)",
+                        bottom: "20px",
+                        width: "260px",
+                        height: "320px",
+                        zIndex: 999991,
+                        pointerEvents: "none",
+                        animation: "pmHeroCharge 9s ease-in both",
+                        animationPlayState: isPaused ? "paused" : "running",
+                    }}
+                >
+                    {heroRiseSpriteUrl.trim() && (
+                        <img
+                            src={heroRiseSpriteUrl.trim()}
+                            alt=""
+                            style={{
+                                position: "absolute",
+                                left: "30px",
+                                bottom: 0,
+                                height: "200px",
+                                transformOrigin: "bottom center",
+                                animation: "pmHeroRise 2s ease-out both",
+                                animationPlayState: isPaused ? "paused" : "running",
+                            }}
+                        />
+                    )}
+                    <div
+                        style={{
+                            position: "absolute",
+                            right: "20px",
+                            bottom: 0,
+                            transformOrigin: "50% 72%",
+                            animation: "pmLanceStrike 9s ease-in both",
+                            animationPlayState: isPaused ? "paused" : "running",
+                        }}
+                    >
+                    <svg
+                        viewBox="0 0 60 320"
+                        width="60"
+                        height="320"
+                        style={{
+                            display: "block",
+                            filter: "drop-shadow(0 0 7px #961832)",
+                            animation: "pmLanceForm 1.8s ease-in-out 1.6s both",
+                            animationPlayState: isPaused ? "paused" : "running",
+                        }}
+                    >
+                        <path d="M30 0 L46 205 L14 205 Z" fill="#961832" />
+                        <path d="M30 0 L34 205 L26 205 Z" fill="#b87683" />
+                        <path d="M2 224 Q30 190 58 224 L36 220 L36 232 L24 232 L24 220 Z" fill="#720916" />
+                        <rect x="26" y="230" width="8" height="70" fill="#45171e" />
+                        <circle cx="30" cy="308" r="9" fill="#720916" />
+                    </svg>
+                    </div>
                 </div>
             )}
 
