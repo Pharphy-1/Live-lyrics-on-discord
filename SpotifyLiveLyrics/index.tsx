@@ -84,8 +84,8 @@ const HERO_SWITCH_MS = 60000; // 1:00, when she stops riding and starts walking
 const HERO_WALK_END_MS = 107000; // 1:47, when the walking stops
 const HERO_RISE_MS = 145000; // 2:25, the video starts
 const HERO_FALL_MS = 128000; // 2:08, defeated again until she rises
-const CLASH_DURATION_MS = 2400; // raise this to make the clash last longer
-const WALTZ_SECONDS = 5.4; // one trip across and back
+const CLASH_DURATION_MS = 2400; // CLASH AND BAM BOM BUM. THEN DANCE
+const WALTZ_SECONDS = 5.4; // IT'S JUST THEM DANCING YOU FUCKING IDIOT
 const LINGER_DURATION_MS = 3200;
 const MAX_LINGERING_LINES = 4;
 const NOTE_GLYPHS = ["♪", "♫", "♬", "♩"];
@@ -133,17 +133,17 @@ const settings = definePluginSettings({
     rendezvousWaltzSpriteUrl: {
         type: OptionType.STRING,
         description: "Exclusive to Mili - Rendezvous: Image/GIF URL for the Meursault & Jeanne waltz sprite",
-        default: "",
+        default: "https://github.com/Pharphy-1/Misc/blob/main/Waltz.png?raw=true",
     },
     rendezvousClashSpriteUrl: {
         type: OptionType.STRING,
         description: "Exclusive to Mili - Rendezvous: Image/GIF URL for the Meursault & Jeanne clash sprite",
-        default: "",
+        default: "https://github.com/Pharphy-1/Misc/blob/main/Clash.png?raw=true",
     },
     rendezvousClashVfxUrl: {
         type: OptionType.STRING,
         description: "Optional: your own image/GIF link for the clash effect (blank = simple sparks)",
-        default: "",
+        default: "https://github.com/Pharphy-1/Misc/blob/main/Clash%20&%20Hit%20-%20Battle%20Spark.gif?raw=true",
     },
     heroSpriteUrl: {
         type: OptionType.STRING,
